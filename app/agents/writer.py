@@ -1,4 +1,4 @@
-import json
+import re
 from langchain_mistralai import ChatMistralAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from app.config import settings
@@ -34,6 +34,42 @@ Include ALL used citation keys. Use the actual source metadata provided.
 Technical, precise, formal academic tone. No fluff. Every sentence should carry information.
 
 Return ONLY the raw LaTeX content. No markdown fences, no explanations."""
+
+_LATEX_REQUIRED = [
+    (r"\\documentclass", r"\documentclass{article}"),
+    (r"\\begin\{document\}", r"\begin{document}"),
+    (r"\\end\{document\}", r"\end{document}"),
+    (r"\\maketitle", r"\maketitle"),
+]
+
+
+def _ensure_latex_structure(latex: str) -> str:
+    latex = latex.strip()
+
+    for pattern, default in _LATEX_REQUIRED:
+        if not re.search(pattern, latex):
+            if pattern == r"\\documentclass":
+                latex = default + "\n" + latex
+            elif pattern == r"\\end\{document\}":
+                latex = latex + "\n" + default + "\n"
+            elif pattern == r"\\begin\{document\}":
+                idx = latex.find(r"\begin{")
+                if idx == -1:
+                    idx = latex.find(r"\title{")
+                if idx == -1:
+                    idx = latex.find(r"\section{")
+                if idx == -1:
+                    idx = len(latex)
+                preamble = latex[:idx].rstrip()
+                body = latex[idx:].lstrip()
+                latex = preamble + "\n" + default + "\n" + body
+            elif pattern == r"\\maketitle":
+                idx = latex.find(r"\begin{document}")
+                if idx >= 0:
+                    after = latex[idx + len(r"\begin{document}"):]
+                    rest = after.lstrip()
+                    latex = latex[: idx + len(r"\begin{document}")] + "\n" + default + "\n" + rest
+    return latex
 
 
 def writer_node(state: ResearchState) -> dict:
@@ -78,6 +114,8 @@ def writer_node(state: ResearchState) -> dict:
             latex = latex[:-3].strip()
         if latex.startswith("latex"):
             latex = latex[5:].strip()
+
+    latex = _ensure_latex_structure(latex)
 
     return {
         "latex_content": latex,
