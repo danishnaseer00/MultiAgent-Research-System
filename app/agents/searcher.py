@@ -1,4 +1,3 @@
-import json
 from langchain_mistralai import ChatMistralAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from app.config import settings
@@ -6,6 +5,36 @@ from app.state import ResearchState, Source
 from app.tools.arxiv_tool import search_arxiv
 from app.tools.openalex_tool import search_openalex
 from app.tools.exa_tool import search_exa
+from app.json_utils import parse_llm_json
+
+_SOURCE_TYPE_ALIASES = {
+    "icml": "arxiv",
+    "neurips": "arxiv",
+    "nips": "arxiv",
+    "acl": "arxiv",
+    "emnlp": "arxiv",
+    "cvpr": "arxiv",
+    "iclr": "arxiv",
+    "aaai": "arxiv",
+    "ijcai": "arxiv",
+    "kdd": "arxiv",
+    "sigmod": "arxiv",
+    "vldb": "arxiv",
+    "osdi": "arxiv",
+    "nsdi": "arxiv",
+    "sosp": "arxiv",
+    "asplos": "arxiv",
+    "pldi": "arxiv",
+    "eurosys": "arxiv",
+    "arxiv": "arxiv",
+    "openalex": "openalex",
+    "exa": "exa",
+}
+
+
+def _normalize_source_type(raw: str) -> str:
+    key = raw.lower().strip().rstrip(".")
+    return _SOURCE_TYPE_ALIASES.get(key, "web")
 
 SEARCHER_PROMPT = """You are a research source curator. Given a research topic and a list of raw search results from ArXiv, OpenAlex, and Exa, your job is to:
 
@@ -89,15 +118,10 @@ def searcher_node(state: ResearchState) -> dict:
         HumanMessage(content=f"Topic: {state.topic}\n\nRaw sources:\n{source_text}"),
     ])
 
-    content = msg.content.strip()
-    if content.startswith("```"):
-        content = content.split("\n", 1)[-1]
-        content = content.rsplit("\n", 1)[0]
-        if content.endswith("```"):
-            content = content[:-3]
+    parsed = parse_llm_json(msg.content)
 
-    parsed = json.loads(content)
-
+    for s in parsed["sources"]:
+        s["source_type"] = _normalize_source_type(s.get("source_type", "web"))
     curated = [Source(**s) for s in parsed["sources"]]
 
     return {

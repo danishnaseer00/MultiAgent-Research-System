@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -6,7 +7,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.config import settings
@@ -79,6 +80,75 @@ async def run_research(req: ResearchRequest):
     )
 
 
+@app.post("/research/run/stream")
+async def run_research_stream(req: ResearchRequest):
+    thread_id = str(uuid.uuid4())[:8]
+    config = {"configurable": {"thread_id": thread_id}}
+    initial = ResearchState(
+        topic=req.topic,
+        max_budget=req.max_budget,
+        max_revisions=req.max_revisions,
+    )
+
+    def _sse(event_type: str, data: dict) -> str:
+        return f"data: {json.dumps({'type': event_type, **data})}\n\n"
+
+    async def event_generator():
+        try:
+            yield _sse("status", {"message": "Pipeline started — planning..."})
+
+            accumulated = initial.model_dump()
+            seen = {"planner": False, "searcher": False, "writer": 0, "reviewer": 0}
+            final = None
+
+            async for step in app.graph.astream(initial, config, stream_mode="updates"):
+                for node_name, output in step.items():
+                    accumulated.update(output)
+
+                    if node_name == "planner" and not seen["planner"]:
+                        seen["planner"] = True
+                        queries = output.get("search_plan", [])
+                        yield _sse("plan", {"queries": queries})
+                        yield _sse("status", {"message": f"Planner: {len(queries)} search queries generated"})
+
+                    elif node_name == "searcher" and not seen["searcher"]:
+                        seen["searcher"] = True
+                        sources_raw = output.get("sources", [])
+                        sources = [s.model_dump() if hasattr(s, "model_dump") else s for s in sources_raw]
+                        yield _sse("sources", {"sources": sources})
+                        yield _sse("status", {"message": f"Searcher: {len(sources)} sources found"})
+
+                    elif node_name == "writer":
+                        seen["writer"] += 1
+                        attempt = seen["writer"]
+                        label = "Writing paper" if attempt == 1 else f"Revising (attempt {attempt})"
+                        yield _sse("status", {"message": f"Writer: {label}"})
+
+                    elif node_name == "reviewer":
+                        seen["reviewer"] += 1
+                        score = output.get("review_score", 0)
+                        status = output.get("status", "")
+                        yield _sse("review", {"score": score, "feedback": output.get("review_feedback", "")})
+                        yield _sse("status", {"message": f"Reviewer: scored {score}/100 — {status}"})
+
+            sources = accumulated.get("sources", [])
+            yield _sse("complete", {
+                "result": {
+                    "review_score": accumulated.get("review_score", 0),
+                    "review_feedback": accumulated.get("review_feedback", ""),
+                    "status": accumulated.get("status", ""),
+                    "latex_content": accumulated.get("latex_content", ""),
+                    "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in sources],
+                    "errors": accumulated.get("errors", []),
+                }
+            })
+
+        except Exception as e:
+            yield _sse("error", {"message": f"{type(e).__name__}: {str(e)[:1000]}"})
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
 class CompileRequest(BaseModel):
     latex: str
     filename: str = "paper"
@@ -113,6 +183,20 @@ async def compile_latex(req: CompileRequest):
             media_type="application/pdf",
             filename=f"{req.filename}.pdf",
         )
+
+
+class LatexDownloadRequest(BaseModel):
+    latex: str
+    filename: str = "paper"
+
+
+@app.post("/research/download-latex")
+async def download_latex(req: LatexDownloadRequest):
+    return PlainTextResponse(
+        content=req.latex,
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="{req.filename}.tex"'},
+    )
 
 
 

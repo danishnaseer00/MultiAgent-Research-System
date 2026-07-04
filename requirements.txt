@@ -11,3 +11,5 @@ pydantic-settings>=2.0.0
 python-dotenv>=1.0.0
 httpx>=0.28.0
 arxiv>=2.1.0
+streamlit>=1.40.0
+requests>=2.32.0

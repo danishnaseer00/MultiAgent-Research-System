@@ -1,8 +1,8 @@
-import json
 from langchain_mistralai import ChatMistralAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from app.config import settings
 from app.state import ResearchState
+from app.json_utils import parse_llm_json
 
 PLANNER_PROMPT = """You are an AI research planning specialist. Your job is to take a research topic and produce a structured search plan that will find relevant, citable academic papers.
 
@@ -39,14 +39,7 @@ def planner_node(state: ResearchState) -> dict:
         HumanMessage(content=f"Topic: {state.topic}"),
     ])
 
-    content = msg.content.strip()
-    if content.startswith("```"):
-        content = content.split("\n", 1)[-1]
-        content = content.rsplit("\n", 1)[0]
-        if content.endswith("```"):
-            content = content[:-3]
-
-    plan = json.loads(content)
+    plan = parse_llm_json(msg.content)
 
     return {
         "search_plan": plan["queries"],

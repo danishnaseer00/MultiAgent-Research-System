@@ -1,8 +1,8 @@
-import json
 from langchain_mistralai import ChatMistralAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from app.config import settings
 from app.state import ResearchState
+from app.json_utils import parse_llm_json
 
 REVIEWER_PROMPT = r"""You are a rigorous academic peer reviewer. Your job is to fact-check a generated LaTeX paper against its source materials and score it.
 
@@ -58,16 +58,7 @@ def reviewer_node(state: ResearchState) -> dict:
                              f"--- PAPER ---\n{state.latex_content}"),
     ])
 
-    content = msg.content.strip()
-    if content.startswith("```"):
-        content = content.split("\n", 1)[-1]
-        content = content.rsplit("\n", 1)[0]
-        if content.endswith("```"):
-            content = content[:-3]
-        if content.startswith("json"):
-            content = content[4:].strip()
-
-    review = json.loads(content)
+    review = parse_llm_json(msg.content)
 
     return {
         "review_score": review["score"],
