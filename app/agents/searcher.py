@@ -1,0 +1,107 @@
+import json
+from langchain_mistralai import ChatMistralAI
+from langchain_core.messages import SystemMessage, HumanMessage
+from app.config import settings
+from app.state import ResearchState, Source
+from app.tools.arxiv_tool import search_arxiv
+from app.tools.openalex_tool import search_openalex
+from app.tools.exa_tool import search_exa
+
+SEARCHER_PROMPT = """You are a research source curator. Given a research topic and a list of raw search results from ArXiv, OpenAlex, and Exa, your job is to:
+
+1. Remove duplicates (same paper from different sources — keep the one with more metadata).
+2. Rank results by relevance to the topic.
+3. Assign a unique citation_key for each source (e.g., "smith2024transformer").
+4. Ensure every source has at least: title, authors, url, published_date.
+5. Return ONLY valid JSON.
+
+## Output format
+{
+  "sources": [
+    {
+      "title": "Exact paper title",
+      "authors": ["Author1", "Author2"],
+      "url": "https://...",
+      "source_type": "arxiv",
+      "published_date": "2024-03-15",
+      "content_snippet": "First 500 chars of abstract...",
+      "citation_key": "author2024keyword"
+    }
+  ],
+  "notes": "Brief synthesis of what these sources collectively cover and what's missing."
+}
+"""
+
+
+def _deduplicate(sources: list[Source]) -> list[Source]:
+    seen_titles: set[str] = set()
+    unique: list[Source] = []
+    for s in sources:
+        key = s.title.lower().strip().rstrip(".")
+        if key not in seen_titles:
+            seen_titles.add(key)
+            unique.append(s)
+    return unique
+
+
+def searcher_node(state: ResearchState) -> dict:
+    raw_sources: list[Source] = []
+
+    for query in state.search_plan:
+        try:
+            raw_sources.extend(search_arxiv(query))
+        except Exception as e:
+            pass
+
+        try:
+            raw_sources.extend(search_openalex(query))
+        except Exception as e:
+            pass
+
+        try:
+            raw_sources.extend(search_exa(query))
+        except Exception as e:
+            pass
+
+    raw_sources = _deduplicate(raw_sources)
+
+    if not raw_sources:
+        return {
+            "sources": [],
+            "status": "no_sources",
+            "errors": ["No sources found for any query"],
+        }
+
+    llm = ChatMistralAI(
+        model=settings.mistral_model,
+        api_key=settings.mistral_api_key,
+        temperature=0.1,
+    )
+
+    source_text = "\n\n".join(
+        f"[{i}] Title: {s.title}\nAuthors: {', '.join(s.authors)}\n"
+        f"URL: {s.url}\nDate: {s.published_date}\nAbstract: {s.content_snippet[:300]}"
+        for i, s in enumerate(raw_sources)
+    )
+
+    msg = llm.invoke([
+        SystemMessage(content=SEARCHER_PROMPT),
+        HumanMessage(content=f"Topic: {state.topic}\n\nRaw sources:\n{source_text}"),
+    ])
+
+    content = msg.content.strip()
+    if content.startswith("```"):
+        content = content.split("\n", 1)[-1]
+        content = content.rsplit("\n", 1)[0]
+        if content.endswith("```"):
+            content = content[:-3]
+
+    parsed = json.loads(content)
+
+    curated = [Source(**s) for s in parsed["sources"]]
+
+    return {
+        "sources": curated,
+        "notes": state.notes + "\n\n" + parsed.get("notes", ""),
+        "status": "writing",
+    }
