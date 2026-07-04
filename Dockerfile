@@ -1,10 +1,4 @@
-FROM python:3.12-slim AS builder
-
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
-
-FROM python:3.12-slim AS runner
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -16,14 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     texlive-science \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -r agent && useradd -r -g agent -d /app -s /sbin/nologin agent
-
-COPY --from=builder /root/.local /root/.local
-ENV PATH=/root/.local/bin:$PATH
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
-
-USER agent
 
 EXPOSE 8000
 
