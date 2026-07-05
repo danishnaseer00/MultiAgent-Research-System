@@ -192,13 +192,14 @@ async def compile_latex(req: CompileRequest):
         tex_path = Path(tmpdir) / f"{req.filename}.tex"
         tex_path.write_text(req.latex, encoding="utf-8")
 
-        result = subprocess.run(
-            ["pdflatex", "-interaction=nonstopmode", f"{req.filename}.tex"],
-            cwd=tmpdir,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        for _ in range(3):
+            result = subprocess.run(
+                ["pdflatex", "-interaction=nonstopmode", f"{req.filename}.tex"],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
     except FileNotFoundError:
         raise HTTPException(status_code=422, detail="pdflatex not found. Is texlive installed?")
 
