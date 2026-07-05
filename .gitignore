@@ -14,4 +14,3 @@ venv/
 *.pdf
 *.log
 .DS_Store
-system_diagram.png
