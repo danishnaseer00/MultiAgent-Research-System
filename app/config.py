@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     langsmith_api_key: str = ""
     langsmith_project: str = "multi-agent-research"
 
+    cors_origins: str = "*"
+
     max_budget_per_run: float = 0.50
     max_revisions: int = 3
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"

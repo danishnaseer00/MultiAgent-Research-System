@@ -1,3 +1,5 @@
+const API_BASE = (import.meta as Record<string, any>).env?.VITE_API_URL || ''
+
 import type { SSEEvent, ResearchResult } from './types'
 
 export interface ResearchConfig {
@@ -11,7 +13,7 @@ export async function streamResearch(
   onEvent: (event: SSEEvent) => void,
   signal?: AbortSignal,
 ): Promise<ResearchResult> {
-  const res = await fetch('/research/run/stream', {
+  const res = await fetch(`${API_BASE}/research/run/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -69,7 +71,7 @@ export async function streamResearch(
 }
 
 export async function compileLatex(latex: string, filename = 'paper') {
-  const res = await fetch('/compile', {
+  const res = await fetch(`${API_BASE}/compile`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ latex, filename }),
@@ -82,14 +84,14 @@ export async function compileLatex(latex: string, filename = 'paper') {
 }
 
 export async function fetchHistory() {
-  const res = await fetch('/research/history')
+  const res = await fetch(`${API_BASE}/research/history`)
   if (!res.ok) throw new Error('Failed to fetch history')
   const data = await res.json()
   return data.runs as import('./types').HistoryRun[]
 }
 
 export async function fetchResult(id: string) {
-  const res = await fetch(`/research/result/${id}`)
+  const res = await fetch(`${API_BASE}/research/result/${id}`)
   if (!res.ok) throw new Error('Failed to fetch result')
   return (await res.json()) as import('./types').FullResult
 }

@@ -1,6 +1,16 @@
 .env
+.env.prod
+.env.local
 __pycache__/
+*.pyc
 
 node_modules/
 dist/
 .pytest_cache/
+
+venv/
+.vscode/
+.idea/
+*.pdf
+*.log
+.DS_Store
