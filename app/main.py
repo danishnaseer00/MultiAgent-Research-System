@@ -7,7 +7,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse, Response
 from pydantic import BaseModel
 
 from app.config import settings
@@ -67,6 +67,9 @@ async def run_research(req: ResearchRequest):
     )
 
     result = await app.graph.ainvoke(initial, config)
+
+    if isinstance(result, dict):
+        result = ResearchState(**result)
 
     return ResearchResponse(
         thread_id=thread_id,
@@ -156,7 +159,10 @@ class CompileRequest(BaseModel):
 
 @app.post("/compile")
 async def compile_latex(req: CompileRequest):
-    with tempfile.TemporaryDirectory() as tmpdir:
+    import tempfile
+
+    try:
+        tmpdir = tempfile.mkdtemp()
         tex_path = Path(tmpdir) / f"{req.filename}.tex"
         tex_path.write_text(req.latex, encoding="utf-8")
 
@@ -167,22 +173,26 @@ async def compile_latex(req: CompileRequest):
             text=True,
             timeout=60,
         )
+    except FileNotFoundError:
+        raise HTTPException(status_code=422, detail="pdflatex not found. Is texlive installed?")
 
-        if result.returncode != 0:
-            raise HTTPException(
-                status_code=422,
-                detail=f"LaTeX compilation failed:\n{result.stderr[-2000:]}",
-            )
-
-        pdf_path = Path(tmpdir) / f"{req.filename}.pdf"
-        if not pdf_path.exists():
-            raise HTTPException(status_code=422, detail="PDF was not generated")
-
-        return FileResponse(
-            pdf_path,
-            media_type="application/pdf",
-            filename=f"{req.filename}.pdf",
+    pdf_path = Path(tmpdir) / f"{req.filename}.pdf"
+    if not pdf_path.exists():
+        log = (result.stdout or "")[-2000:] + "\n" + (result.stderr or "")[-2000:]
+        raise HTTPException(
+            status_code=422,
+            detail=f"LaTeX compilation failed:\n{log}",
         )
+
+    pdf_bytes = pdf_path.read_bytes()
+    import shutil
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{req.filename}.pdf"'},
+    )
 
 
 class LatexDownloadRequest(BaseModel):

@@ -12,27 +12,31 @@
     min-height: 100dvh;
   }
 
-  ::selection {
+  .dark ::selection {
     background-color: rgba(16, 185, 129, 0.3);
     color: #fafafa;
   }
 
-  ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+  ::selection {
+    background-color: rgba(16, 185, 129, 0.25);
+    color: #18181b;
   }
 
-  ::-webkit-scrollbar-track {
+  .dark ::-webkit-scrollbar-track {
     background: #09090b;
   }
 
+  ::-webkit-scrollbar-track {
+    background: #f4f4f5;
+  }
+
   ::-webkit-scrollbar-thumb {
-    background: #3f3f46;
+    background: #a1a1aa;
     border-radius: 3px;
   }
 
-  ::-webkit-scrollbar-thumb:hover {
-    background: #52525b;
+  .dark ::-webkit-scrollbar-thumb {
+    background: #3f3f46;
   }
 }
 
