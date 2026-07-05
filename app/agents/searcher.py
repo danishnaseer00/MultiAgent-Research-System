@@ -74,23 +74,44 @@ def _deduplicate(sources: list[Source]) -> list[Source]:
 
 
 def searcher_node(state: ResearchState) -> dict:
+    budget = state.max_budget
+
+    if budget < 0.25:
+        max_per_query = 2
+        include_exa = False
+        query_limit = 3
+    elif budget < 0.50:
+        max_per_query = 5
+        include_exa = False
+        query_limit = 5
+    elif budget < 1.00:
+        max_per_query = 8
+        include_exa = True
+        query_limit = 8
+    else:
+        max_per_query = 15
+        include_exa = True
+        query_limit = 99
+
+    queries = state.search_plan[:query_limit]
     raw_sources: list[Source] = []
 
-    for query in state.search_plan:
+    for query in queries:
         try:
-            raw_sources.extend(search_arxiv(query))
-        except Exception as e:
+            raw_sources.extend(search_arxiv(query, max_results=max_per_query))
+        except Exception:
             pass
 
         try:
-            raw_sources.extend(search_openalex(query))
-        except Exception as e:
+            raw_sources.extend(search_openalex(query, max_results=max_per_query))
+        except Exception:
             pass
 
-        try:
-            raw_sources.extend(search_exa(query))
-        except Exception as e:
-            pass
+        if include_exa:
+            try:
+                raw_sources.extend(search_exa(query))
+            except Exception:
+                pass
 
     raw_sources = _deduplicate(raw_sources)
 
