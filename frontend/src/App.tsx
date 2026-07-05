@@ -29,7 +29,7 @@ function App() {
       <header className="border-b border-zinc-200 dark:border-zinc-800/60 transition-colors duration-200">
         <div className="max-w-4xl mx-auto px-6 py-5 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <span className="text-xl" role="img" aria-label="test tube">🧪</span>
+            {/* <span className="text-xl" role="img" aria-label="test tube">🧪</span> */}
             <div>
               <h1 className="text-[15px] font-medium tracking-tight">Research System</h1>
               <p className="text-[11px] text-zinc-400 dark:text-zinc-500 tracking-wide transition-colors duration-200">Multi-agent paper pipeline</p>
@@ -174,9 +174,9 @@ function App() {
 
           {state.stage === 'idle' && (
             <div className="text-center py-16">
-              <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 mb-4 transition-colors duration-200">
-                <span className="text-xl">🧪</span>
-              </div>
+              {/* <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 mb-4 transition-colors duration-200"> */}
+                {/* <span className="text-xl">🧪</span> */}
+              {/* zaq</div> */}
               <p className="text-[14px] text-zinc-400 dark:text-zinc-500 max-w-sm mx-auto leading-relaxed transition-colors duration-200">
                 Enter a research topic above. The system searches ArXiv, OpenAlex, and Exa, writes a LaTeX paper, and reviews it.
               </p>

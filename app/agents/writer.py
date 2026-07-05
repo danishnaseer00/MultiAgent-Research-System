@@ -15,15 +15,16 @@ WRITER_PROMPT = r"""You are an academic AI research paper writer. Given a topic,
 ## Paper structure
 1. \documentclass{article} at the top
 2. \title{} and \author{}
-3. \begin{abstract} ... \end{abstract}
+3. \begin{document}
 4. \maketitle
-5. \section{Introduction} — context, problem, contributions
-6. \section{Related Work} — organized by theme, with \cite{} for each
-7. \section{Background / Preliminaries} — technical foundations
-8. \section{Method / Approach} — how things work
-9. \section{Discussion} — implications, limitations
-10. \section{Conclusion and Future Work}
-11. \begin{thebibliography}{99} with \bibitem entries at the end
+5. \begin{abstract} ... \end{abstract}
+6. \section{Introduction} — context, problem, contributions
+7. \section{Related Work} — organized by theme, with \cite{} for each
+8. \section{Background / Preliminaries} — technical foundations
+9. \section{Method / Approach} — how things work
+10. \section{Discussion} — implications, limitations
+11. \section{Conclusion and Future Work}
+12. \begin{thebibliography}{99} with \bibitem entries at the end
 
 ## Bibliography format
 Include a \begin{thebibliography}{99} section at the end with all cited works.
@@ -45,6 +46,16 @@ _LATEX_REQUIRED = [
 
 def _ensure_latex_structure(latex: str) -> str:
     latex = latex.strip()
+
+    # Ensure \maketitle comes before \begin{abstract}
+    mt = latex.find(r"\maketitle")
+    ab = latex.find(r"\begin{abstract}")
+    ae = latex.find(r"\end{abstract}")
+    if mt >= 0 and ab >= 0 and ae > ab and ab < mt:
+        abstract_block = latex[ab:ae + len(r"\end{abstract}")]
+        latex = latex[:ab] + latex[ae + len(r"\end{abstract}"):]
+        insert_pos = latex.find(r"\maketitle") + len(r"\maketitle")
+        latex = latex[:insert_pos] + "\n" + abstract_block + latex[insert_pos:]
 
     for pattern, default in _LATEX_REQUIRED:
         if not re.search(pattern, latex):
