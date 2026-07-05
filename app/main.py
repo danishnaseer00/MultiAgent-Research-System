@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.graph import build_graph
 from app.state import ResearchState
+from app.database import init_db, save_run, get_history, get_run
 
 
 @asynccontextmanager
@@ -22,6 +23,7 @@ async def lifespan(app: FastAPI):
         os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
         os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
 
+    await init_db()
     graph_builder = build_graph()
     app.graph = graph_builder.compile()
     yield
@@ -70,6 +72,17 @@ async def run_research(req: ResearchRequest):
 
     if isinstance(result, dict):
         result = ResearchState(**result)
+
+    await save_run(
+        thread_id=thread_id,
+        topic=result.topic,
+        status=result.status,
+        latex_content=result.latex_content,
+        review_score=result.review_score,
+        review_feedback=result.review_feedback,
+        sources=[s.model_dump() for s in result.sources] if result.sources else [],
+        errors=result.errors or [],
+    )
 
     return ResearchResponse(
         thread_id=thread_id,
@@ -135,18 +148,31 @@ async def run_research_stream(req: ResearchRequest):
                         yield _sse("status", {"message": f"Reviewer: scored {score}/100 — {status}"})
 
             sources = accumulated.get("sources", [])
+            sources_dict = [s.model_dump() if hasattr(s, "model_dump") else s for s in sources]
             yield _sse("complete", {
                 "result": {
                     "review_score": accumulated.get("review_score", 0),
                     "review_feedback": accumulated.get("review_feedback", ""),
                     "status": accumulated.get("status", ""),
                     "latex_content": accumulated.get("latex_content", ""),
-                    "sources": [s.model_dump() if hasattr(s, "model_dump") else s for s in sources],
+                    "sources": sources_dict,
                     "errors": accumulated.get("errors", []),
                 }
             })
 
+            await save_run(
+                thread_id=thread_id,
+                topic=req.topic,
+                status=accumulated.get("status", "completed"),
+                latex_content=accumulated.get("latex_content", ""),
+                review_score=accumulated.get("review_score", 0),
+                review_feedback=accumulated.get("review_feedback", ""),
+                sources=sources_dict,
+                errors=accumulated.get("errors", []),
+            )
+
         except Exception as e:
+            await save_run(thread_id=thread_id, topic=req.topic, status="error", errors=[str(e)[:1000]])
             yield _sse("error", {"message": f"{type(e).__name__}: {str(e)[:1000]}"})
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
@@ -207,6 +233,20 @@ async def download_latex(req: LatexDownloadRequest):
         media_type="text/plain",
         headers={"Content-Disposition": f'attachment; filename="{req.filename}.tex"'},
     )
+
+
+@app.get("/research/history")
+async def research_history():
+    runs = await get_history()
+    return {"runs": runs}
+
+
+@app.get("/research/result/{thread_id}")
+async def research_result(thread_id: str):
+    run = await get_run(thread_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Research run not found")
+    return run
 
 
 

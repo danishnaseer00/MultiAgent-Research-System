@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback } from 'react'
-import { Spinner, CheckCircle, XCircle, CopySimple, Check, Sun, Moon } from '@phosphor-icons/react'
+import { Spinner, CheckCircle, XCircle, CopySimple, Check, Sun, Moon, Clock } from '@phosphor-icons/react'
 import { motion, AnimatePresence } from 'motion/react'
 import { useResearch } from './hooks/useResearch'
-import { compileLatex } from './api'
-import type { ResearchResult } from './types'
+import { compileLatex, fetchHistory, fetchResult } from './api'
+import type { ResearchResult, HistoryRun, FullResult } from './types'
 
 function App() {
   const [topic, setTopic] = useState('')
@@ -12,31 +12,91 @@ function App() {
   const [dark, setDark] = useState(true)
   const { state, run, reset } = useResearch()
   const [showConfig, setShowConfig] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
+  const [historyRuns, setHistoryRuns] = useState<HistoryRun[]>([])
+  const [loadedHistory, setLoadedHistory] = useState<FullResult | null>(null)
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
   }, [dark])
 
+  useEffect(() => {
+    fetchHistory().then(setHistoryRuns).catch(() => {})
+  }, [state.stage])
+
   const handleSubmit = () => {
     if (!topic.trim()) return
+    setLoadedHistory(null)
     run({ topic: topic.trim(), max_budget: maxBudget, max_revisions: maxRevisions })
   }
+
+  const handleLoadHistory = async (id: string) => {
+    try {
+      const result = await fetchResult(id)
+      setLoadedHistory(result)
+      setShowHistory(false)
+    } catch { /* ignore */ }
+  }
+
+  const displayResult = state.stage === 'done' && state.result ? state.result : null
 
   const isRunning = ['planning', 'searching', 'writing', 'reviewing'].includes(state.stage)
 
   return (
     <div className="min-h-dvh flex flex-col bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 transition-colors duration-200">
-      <header className="border-b border-zinc-200 dark:border-zinc-800/60 transition-colors duration-200">
+      <header className="border-b border-zinc-200 dark:border-zinc-800/60 transition-colors duration-200 relative">
         <div className="max-w-4xl mx-auto px-6 py-5 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            {/* <span className="text-xl" role="img" aria-label="test tube">🧪</span> */}
             <div>
               <h1 className="text-[15px] font-medium tracking-tight">Research System</h1>
               <p className="text-[11px] text-zinc-400 dark:text-zinc-500 tracking-wide transition-colors duration-200">Multi-agent paper pipeline</p>
             </div>
           </div>
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2 text-[11px] text-zinc-400 dark:text-zinc-600 transition-colors duration-200">
+          <div className="flex items-center gap-1">
+            <div className="relative">
+              <button
+                onClick={() => { setShowHistory(!showHistory); fetchHistory().then(setHistoryRuns).catch(() => {}) }}
+                className="p-2 rounded-lg text-zinc-400 dark:text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all duration-150 active:scale-[0.93]"
+                aria-label="History"
+              >
+                <Clock size={16} />
+              </button>
+              <AnimatePresence>
+                {showHistory && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -4, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                    transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
+                    className="absolute right-0 top-full mt-2 w-80 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl shadow-lg overflow-hidden z-50 transition-colors duration-200"
+                  >
+                    <div className="p-3">
+                      <p className="text-[11px] text-zinc-400 dark:text-zinc-500 uppercase tracking-wider font-medium mb-2 transition-colors duration-200">Past runs</p>
+                      {historyRuns.length === 0 ? (
+                        <p className="text-[13px] text-zinc-400 dark:text-zinc-600 py-4 text-center transition-colors duration-200">No history yet</p>
+                      ) : (
+                        <div className="space-y-1 max-h-64 overflow-y-auto">
+                          {historyRuns.map((run) => (
+                            <button
+                              key={run.id}
+                              onClick={() => handleLoadHistory(run.id)}
+                              className="w-full text-left px-3 py-2 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors duration-150"
+                            >
+                              <p className="text-[13px] text-zinc-700 dark:text-zinc-300 truncate transition-colors duration-200">{run.topic}</p>
+                              <div className="flex items-center gap-3 mt-0.5">
+                                <span className={`text-[11px] font-medium ${run.review_score >= 80 ? 'text-emerald-500' : run.review_score >= 50 ? 'text-amber-500' : 'text-red-500'}`}>{run.review_score}/100</span>
+                                <span className="text-[11px] text-zinc-400 dark:text-zinc-600 capitalize transition-colors duration-200">{run.status}</span>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-zinc-400 dark:text-zinc-600 transition-colors duration-200 ml-1">
               <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500/70" />
               API connected
             </div>
@@ -152,8 +212,12 @@ function App() {
 
           {isRunning && <PipelineProgress state={state} />}
 
-          {state.stage === 'done' && state.result && (
-            <ResultsSection result={state.result} />
+          {displayResult && (
+            <ResultsSection result={displayResult} />
+          )}
+
+          {loadedHistory && (
+            <LoadedHistorySection result={loadedHistory} onBack={() => setLoadedHistory(null)} />
           )}
 
           {state.stage === 'error' && (
@@ -172,11 +236,8 @@ function App() {
             </motion.div>
           )}
 
-          {state.stage === 'idle' && (
+          {state.stage === 'idle' && !loadedHistory && (
             <div className="text-center py-16">
-              {/* <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 mb-4 transition-colors duration-200"> */}
-                {/* <span className="text-xl">🧪</span> */}
-              {/* zaq</div> */}
               <p className="text-[14px] text-zinc-400 dark:text-zinc-500 max-w-sm mx-auto leading-relaxed transition-colors duration-200">
                 Enter a research topic above. The system searches ArXiv, OpenAlex, and Exa, writes a LaTeX paper, and reviews it.
               </p>
@@ -249,6 +310,30 @@ function PipelineProgress({ state }: { state: ReturnType<typeof useResearch>['st
           )
         })}
       </div>
+    </motion.section>
+  )
+}
+
+function LoadedHistorySection({ result, onBack }: { result: FullResult; onBack: () => void }) {
+  return (
+    <motion.section
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      className="space-y-4"
+    >
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="text-[11px] text-zinc-400 dark:text-zinc-500 uppercase tracking-wider font-medium transition-colors duration-200">Historical result</p>
+          <p className="text-[15px] font-medium text-zinc-800 dark:text-zinc-200 mt-0.5 transition-colors duration-200">{result.topic}</p>
+        </div>
+        <button
+          onClick={onBack}
+          className="px-4 py-2 text-[13px] font-medium bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 rounded-lg transition-all duration-150 active:scale-[0.97]"
+        >
+          Back
+        </button>
+      </div>
+      <ResultsSection result={result} />
     </motion.section>
   )
 }

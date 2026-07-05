@@ -80,3 +80,16 @@ export async function compileLatex(latex: string, filename = 'paper') {
   }
   return res.blob()
 }
+
+export async function fetchHistory() {
+  const res = await fetch('/research/history')
+  if (!res.ok) throw new Error('Failed to fetch history')
+  const data = await res.json()
+  return data.runs as import('./types').HistoryRun[]
+}
+
+export async function fetchResult(id: string) {
+  const res = await fetch(`/research/result/${id}`)
+  if (!res.ok) throw new Error('Failed to fetch result')
+  return (await res.json()) as import('./types').FullResult
+}

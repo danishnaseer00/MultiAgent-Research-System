@@ -57,3 +57,17 @@ export type SSEEvent =
   | SSEErrorEvent
 
 export type PipelineStage = 'idle' | 'planning' | 'searching' | 'writing' | 'reviewing' | 'done' | 'error'
+
+export interface HistoryRun {
+  id: string
+  topic: string
+  status: string
+  review_score: number
+  created_at: string
+}
+
+export interface FullResult extends ResearchResult {
+  id: string
+  topic: string
+  created_at: string
+}
