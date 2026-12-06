@@ -34,15 +34,26 @@ def planner_node(state: ResearchState) -> dict:
         temperature=0.1,
     )
 
-    msg = llm.invoke([
-        SystemMessage(content=PLANNER_PROMPT),
-        HumanMessage(content=f"Topic: {state.topic}"),
-    ])
-
-    plan = parse_llm_json(msg.content)
+    try:
+        msg = llm.invoke([
+            SystemMessage(content=PLANNER_PROMPT),
+            HumanMessage(content=f"Topic: {state.topic}"),
+        ])
+        plan = parse_llm_json(msg.content)
+        queries = plan["queries"]
+        if not isinstance(queries, list) or not queries:
+            raise ValueError("planner returned an empty query list")
+        notes = plan.get("direction", "")
+        errors = state.errors
+    except Exception as exc:
+        # A failed plan should degrade to a broad topic search, not kill the run.
+        queries = [state.topic]
+        notes = f"Planner fallback: {type(exc).__name__}"
+        errors = state.errors + [f"Planning failed: {type(exc).__name__}: {exc}"]
 
     return {
-        "search_plan": plan["queries"],
-        "notes": plan.get("direction", ""),
+        "search_plan": queries,
+        "notes": notes,
         "status": "searching",
+        "errors": errors,
     }

@@ -4,6 +4,30 @@ from app.state import Source
 OPENALEX_BASE = "https://api.openalex.org"
 
 
+def _abstract_from_inverted_index(index: dict | None) -> str:
+    """Rebuild plain text from OpenAlex's inverted abstract index.
+
+    OpenAlex stores abstracts as ``{word: [position, ...]}``. The old code put
+    that dict straight into a ``str`` field, which raised a Pydantic
+    ValidationError and was silently swallowed by the searcher.
+    """
+    if not isinstance(index, dict) or not index:
+        return ""
+
+    positioned: list[tuple[int, str]] = []
+    for word, positions in index.items():
+        if not isinstance(positions, list):
+            continue
+        for position in positions:
+            try:
+                positioned.append((int(position), word))
+            except (TypeError, ValueError):
+                continue
+
+    positioned.sort(key=lambda item: item[0])
+    return " ".join(word for _, word in positioned)
+
+
 def search_openalex(query: str, max_results: int = 5) -> list[Source]:
     params = {
         "search": query,
@@ -24,18 +48,19 @@ def search_openalex(query: str, max_results: int = 5) -> list[Source]:
             if a.get("author")
         ]
         doi = result.get("doi", "")
-        url = doi or result.get("open_access", {}).get("oa_url", "")
+        url = doi or result.get("open_access", {}).get("oa_url", "") or result.get("id", "")
         pub_date = result.get("publication_date", "")
 
-        source = Source(
-            title=result.get("title", ""),
+        sources.append(Source(
+            title=result.get("title", "") or "",
             authors=authors,
             url=url,
             source_type="openalex",
             published_date=pub_date or "",
-            content_snippet=result.get("abstract_inverted_index", ""),  # placeholder
+            content_snippet=_abstract_from_inverted_index(
+                result.get("abstract_inverted_index")
+            )[:500],
             citation_key=f"openalex_{result.get('id', '').split('/')[-1]}",
-        )
-        sources.append(source)
+        ))
 
     return sources

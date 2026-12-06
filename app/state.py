@@ -1,5 +1,10 @@
-from pydantic import BaseModel, Field
+import operator
 from datetime import datetime, timezone
+from typing import Annotated, Any
+
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
+from pydantic import BaseModel, Field
 
 
 class Source(BaseModel):
@@ -10,6 +15,20 @@ class Source(BaseModel):
     published_date: str = ""
     content_snippet: str = ""
     citation_key: str = ""
+
+
+class ReviewIssue(BaseModel):
+    severity: str = "minor"
+    location: str = ""
+    problem: str = ""
+    fix: str = ""
+
+
+class AgentReview(BaseModel):
+    score: int = 0
+    feedback: str = ""
+    issues: list[ReviewIssue] = Field(default_factory=list)
+    error: str = ""
 
 
 class ResearchState(BaseModel):
@@ -27,3 +46,27 @@ class ResearchState(BaseModel):
     total_cost: float = 0.0
     max_budget: float = 0.50
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    # --- Search agent scratchpad -------------------------------------------
+    # This is the ReAct transcript for the search worker. Only AI and tool
+    # messages are stored here; the system prompt is rebuilt on each turn.
+    search_messages: Annotated[list[AnyMessage], add_messages] = Field(default_factory=list)
+    search_iterations: int = 0
+    raw_sources: list[Source] = Field(default_factory=list)
+
+    # --- Writer agent state ------------------------------------------------
+    compile_attempts: int = 0
+    compile_ok: bool = False
+    compile_log: str = ""
+
+    # --- Review team state -------------------------------------------------
+    citation_review: AgentReview = Field(default_factory=AgentReview)
+    fact_review: AgentReview = Field(default_factory=AgentReview)
+    style_review: AgentReview = Field(default_factory=AgentReview)
+    review_issues: list[ReviewIssue] = Field(default_factory=list)
+    review_dimensions: dict[str, int] = Field(default_factory=dict)
+
+    # --- Observability -----------------------------------------------------
+    # operator.add lets parallel review branches append without clobbering
+    # each other's traces.
+    agent_trace: Annotated[list[dict[str, Any]], operator.add] = Field(default_factory=list)

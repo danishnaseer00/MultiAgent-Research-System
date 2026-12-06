@@ -23,5 +23,13 @@ class Settings(BaseSettings):
     max_revisions: int = 3
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
+    # Agent runtime controls
+    checkpointing_enabled: bool = True
+    checkpoint_pool_max_size: int = 10
+    search_max_iterations: int = 3
+    max_sources_per_run: int = 20
+    max_compile_attempts: int = 3
+    compile_pdfs: bool = True
+
 
 settings = Settings()

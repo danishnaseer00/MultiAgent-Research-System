@@ -1,8 +1,12 @@
 import re
+
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_mistralai import ChatMistralAI
-from langchain_core.messages import SystemMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+
 from app.config import settings
 from app.state import ResearchState
+from app.tools.latex import compile_latex, pdflatex_available
 
 WRITER_PROMPT = r"""You are an academic AI research paper writer. Given a topic, curated sources with citation keys, and research notes, produce a complete LaTeX paper.
 
@@ -35,6 +39,10 @@ Include ALL used citation keys. Use the actual source metadata provided.
 Technical, precise, formal academic tone. No fluff. Every sentence should carry information.
 
 Return ONLY the raw LaTeX content. No markdown fences, no explanations."""
+
+REPAIR_PROMPT = r"""You are a LaTeX repair agent. You receive a paper and the log from a failed pdflatex compile. Fix ONLY the LaTeX errors in the log. Do not change the paper's content, citations, or structure unless required to make it compile.
+
+Return ONLY the corrected raw LaTeX. No markdown fences, no explanations."""
 
 _LATEX_REQUIRED = [
     (r"\\documentclass", r"\documentclass{article}"),
@@ -83,17 +91,20 @@ def _ensure_latex_structure(latex: str) -> str:
     return latex
 
 
-def writer_node(state: ResearchState) -> dict:
-    revision_context = ""
-    if state.revision_count > 0 and state.review_feedback:
-        revision_context = (
-            f"\n\n## Revision requested (attempt {state.revision_count}/{state.max_revisions})\n"
-            f"Previous review feedback to address:\n{state.review_feedback}\n"
-            f"Previous score: {state.review_score}/100\n\n"
-            "Fix ALL issues mentioned above. Improve the paper until it would score 80+."
-        )
+def _clean_latex(content: str) -> str:
+    latex = content.strip()
+    if latex.startswith("```"):
+        lines = latex.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        latex = "\n".join(lines).strip()
+    return _ensure_latex_structure(latex)
 
-    sources_text = "\n\n".join(
+
+def _sources_text(state: ResearchState) -> str:
+    return "\n\n".join(
         f"Key: {s.citation_key}\n"
         f"Title: {s.title}\n"
         f"Authors: {', '.join(s.authors)}\n"
@@ -103,6 +114,19 @@ def writer_node(state: ResearchState) -> dict:
         for s in state.sources
     )
 
+
+def _revision_context(state: ResearchState) -> str:
+    if state.revision_count <= 0 or not state.review_feedback:
+        return ""
+    return (
+        f"\n\n## Revision requested (attempt {state.revision_count}/{state.max_revisions})\n"
+        f"Previous review feedback to address:\n{state.review_feedback}\n"
+        f"Previous score: {state.review_score}/100\n\n"
+        "Fix ALL issues mentioned above. Improve the paper until it would score 80+."
+    )
+
+
+def draft_node(state: ResearchState) -> dict:
     llm = ChatMistralAI(
         model=settings.mistral_model,
         api_key=settings.mistral_api_key,
@@ -111,24 +135,148 @@ def writer_node(state: ResearchState) -> dict:
 
     msg = llm.invoke([
         SystemMessage(content=WRITER_PROMPT),
-        HumanMessage(content=f"Topic: {state.topic}\n\n"
-                             f"Research notes: {state.notes}\n\n"
-                             f"Available sources with citation keys:\n{sources_text}"
-                             f"{revision_context}"),
+        HumanMessage(
+            content=f"Topic: {state.topic}\n\n"
+                    f"Research notes: {state.notes}\n\n"
+                    f"Available sources with citation keys:\n{_sources_text(state)}"
+                    f"{_revision_context(state)}"
+        ),
     ])
 
-    latex = msg.content.strip()
-    if latex.startswith("```"):
-        latex = latex.split("\n", 1)[-1]
-        latex = latex.rsplit("\n", 1)[0]
-        if latex.endswith("```"):
-            latex = latex[:-3].strip()
-        if latex.startswith("latex"):
-            latex = latex[5:].strip()
-
-    latex = _ensure_latex_structure(latex)
+    latex = _clean_latex(msg.content)
 
     return {
         "latex_content": latex,
         "status": "reviewing",
+        "compile_attempts": 0,
+        "compile_ok": False,
+        "compile_log": "",
+        "agent_trace": [{
+            "agent": "writer",
+            "event": "draft",
+            "detail": f"{len(latex)} chars, revision={state.revision_count}",
+        }],
     }
+
+
+def compile_node(state: ResearchState) -> dict:
+    attempts = state.compile_attempts + 1
+
+    if not settings.compile_pdfs:
+        return {
+            "compile_ok": True,
+            "compile_log": "PDF compilation disabled by configuration",
+            "compile_attempts": attempts,
+            "agent_trace": [{
+                "agent": "writer",
+                "event": "compile_skipped",
+                "detail": "compile_pdfs=false",
+            }],
+        }
+
+    if not pdflatex_available():
+        return {
+            "compile_ok": True,
+            "compile_log": "pdflatex not available; compile step skipped",
+            "compile_attempts": attempts,
+            "agent_trace": [{
+                "agent": "writer",
+                "event": "compile_skipped",
+                "detail": "pdflatex not on PATH",
+            }],
+        }
+
+    ok, log = compile_latex(state.latex_content)
+
+    errors = state.errors
+    if not ok and attempts >= settings.max_compile_attempts:
+        errors = state.errors + [f"LaTeX compilation failed after {attempts} attempts"]
+
+    return {
+        "compile_ok": ok,
+        "compile_log": log,
+        "compile_attempts": attempts,
+        "errors": errors,
+        "agent_trace": [{
+            "agent": "writer",
+            "event": "compile",
+            "detail": f"attempt={attempts} ok={ok}",
+        }],
+    }
+
+
+def repair_node(state: ResearchState) -> dict:
+    llm = ChatMistralAI(
+        model=settings.mistral_model,
+        api_key=settings.mistral_api_key,
+        temperature=0.0,
+    )
+
+    msg = llm.invoke([
+        SystemMessage(content=REPAIR_PROMPT),
+        HumanMessage(
+            content=f"--- LATEX ---\n{state.latex_content}\n\n"
+                    f"--- COMPILE LOG ---\n{state.compile_log[-3000:]}"
+        ),
+    ])
+
+    latex = _clean_latex(msg.content)
+
+    return {
+        "latex_content": latex,
+        "agent_trace": [{
+            "agent": "writer",
+            "event": "repair",
+            "detail": f"attempt={state.compile_attempts}",
+        }],
+    }
+
+
+def route_after_compile(state: ResearchState) -> str:
+    if state.compile_ok or state.compile_attempts >= settings.max_compile_attempts:
+        return "done"
+    return "repair"
+
+
+def build_writer_agent():
+    builder = StateGraph(ResearchState)
+
+    builder.add_node("draft", draft_node)
+    builder.add_node("compile", compile_node)
+    builder.add_node("repair", repair_node)
+
+    builder.add_edge(START, "draft")
+    builder.add_edge("draft", "compile")
+    builder.add_conditional_edges(
+        "compile",
+        route_after_compile,
+        {"repair": "repair", "done": END},
+    )
+    builder.add_edge("repair", "compile")
+
+    return builder.compile()
+
+
+_writer_agent = build_writer_agent()
+
+
+def writer_node(state: ResearchState) -> dict:
+    """Top-level node wrapper: run the writer agent subgraph.
+
+    Returns only writer-owned fields plus the trace entries added by this run,
+    so a revision pass does not re-emit the previous pass's trace.
+    """
+    trace_start = len(state.agent_trace)
+    result = _writer_agent.invoke(state)
+
+    keys = (
+        "latex_content",
+        "status",
+        "compile_attempts",
+        "compile_ok",
+        "compile_log",
+        "errors",
+    )
+    update = {key: result[key] for key in keys if key in result}
+    update["agent_trace"] = result.get("agent_trace", [])[trace_start:]
+    return update

@@ -1,33 +1,77 @@
 import json
+import logging
 import os
-import subprocess
-import tempfile
 import uuid
-from pathlib import Path
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse, Response
+from fastapi.responses import PlainTextResponse, StreamingResponse, Response
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.graph import build_graph
 from app.state import ResearchState
 from app.database import init_db, save_run, get_history, get_run
+from app.tools.latex import compile_latex_pdf
+
+logger = logging.getLogger("app.main")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logging.basicConfig(level=settings.log_level)
+
     if settings.langsmith_tracing:
         os.environ["LANGSMITH_TRACING"] = "true"
         os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
         os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
 
     await init_db()
+
     graph_builder = build_graph()
-    app.graph = graph_builder.compile()
-    yield
+    checkpoint_stack = AsyncExitStack()
+    checkpointer = None
+
+    if settings.checkpointing_enabled:
+        try:
+            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+            from psycopg.rows import dict_row
+            from psycopg_pool import AsyncConnectionPool
+
+            pool = AsyncConnectionPool(
+                conninfo=settings.database_url,
+                min_size=1,
+                max_size=settings.checkpoint_pool_max_size,
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                },
+                open=False,
+            )
+            await checkpoint_stack.enter_async_context(pool)
+            checkpointer = AsyncPostgresSaver(pool)
+            await checkpointer.setup()
+            logger.info("Postgres checkpointer ready")
+        except Exception:
+            logger.exception(
+                "Postgres checkpointer unavailable; falling back to in-memory checkpoints"
+            )
+            await checkpoint_stack.aclose()
+            checkpoint_stack = AsyncExitStack()
+            from langgraph.checkpoint.memory import InMemorySaver
+
+            checkpointer = InMemorySaver()
+
+    app.graph = graph_builder.compile(checkpointer=checkpointer)
+    app.state.checkpoint_stack = checkpoint_stack
+
+    try:
+        yield
+    finally:
+        await checkpoint_stack.aclose()
 
 
 app = FastAPI(title="Multi-Agent Research System", lifespan=lifespan)
@@ -49,8 +93,8 @@ async def health():
 
 class ResearchRequest(BaseModel):
     topic: str
-    max_budget: float = 0.50
-    max_revisions: int = 3
+    max_budget: float = settings.max_budget_per_run
+    max_revisions: int = settings.max_revisions
 
 
 class ResearchResponse(BaseModel):
@@ -125,7 +169,6 @@ async def run_research_stream(req: ResearchRequest):
 
             accumulated = initial.model_dump()
             seen = {"planner": False, "searcher": False, "writer": 0, "reviewer": 0}
-            final = None
 
             async for step in app.graph.astream(initial, config, stream_mode="updates"):
                 for node_name, output in step.items():
@@ -159,6 +202,23 @@ async def run_research_stream(req: ResearchRequest):
 
             sources = accumulated.get("sources", [])
             sources_dict = [s.model_dump() if hasattr(s, "model_dump") else s for s in sources]
+
+            # Persist before emitting "complete". If the client closes the
+            # stream immediately, the run still lands in history.
+            try:
+                await save_run(
+                    thread_id=thread_id,
+                    topic=req.topic,
+                    status=accumulated.get("status", "completed"),
+                    latex_content=accumulated.get("latex_content", ""),
+                    review_score=accumulated.get("review_score", 0),
+                    review_feedback=accumulated.get("review_feedback", ""),
+                    sources=sources_dict,
+                    errors=accumulated.get("errors", []),
+                )
+            except Exception:
+                logger.exception("Failed to persist research run %s", thread_id)
+
             yield _sse("complete", {
                 "result": {
                     "review_score": accumulated.get("review_score", 0),
@@ -169,17 +229,6 @@ async def run_research_stream(req: ResearchRequest):
                     "errors": accumulated.get("errors", []),
                 }
             })
-
-            await save_run(
-                thread_id=thread_id,
-                topic=req.topic,
-                status=accumulated.get("status", "completed"),
-                latex_content=accumulated.get("latex_content", ""),
-                review_score=accumulated.get("review_score", 0),
-                review_feedback=accumulated.get("review_feedback", ""),
-                sources=sources_dict,
-                errors=accumulated.get("errors", []),
-            )
 
         except Exception as e:
             await save_run(thread_id=thread_id, topic=req.topic, status="error", errors=[str(e)[:1000]])
@@ -195,35 +244,17 @@ class CompileRequest(BaseModel):
 
 @app.post("/compile")
 async def compile_latex(req: CompileRequest):
-    import tempfile
+    pdf_bytes, log = await run_in_threadpool(
+        compile_latex_pdf,
+        req.latex,
+        req.filename,
+    )
 
-    try:
-        tmpdir = tempfile.mkdtemp()
-        tex_path = Path(tmpdir) / f"{req.filename}.tex"
-        tex_path.write_text(req.latex, encoding="utf-8")
-
-        for _ in range(3):
-            result = subprocess.run(
-                ["pdflatex", "-interaction=nonstopmode", f"{req.filename}.tex"],
-                cwd=tmpdir,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-    except FileNotFoundError:
-        raise HTTPException(status_code=422, detail="pdflatex not found. Is texlive installed?")
-
-    pdf_path = Path(tmpdir) / f"{req.filename}.pdf"
-    if not pdf_path.exists():
-        log = (result.stdout or "")[-2000:] + "\n" + (result.stderr or "")[-2000:]
+    if pdf_bytes is None:
         raise HTTPException(
             status_code=422,
             detail=f"LaTeX compilation failed:\n{log}",
         )
-
-    pdf_bytes = pdf_path.read_bytes()
-    import shutil
-    shutil.rmtree(tmpdir, ignore_errors=True)
 
     return Response(
         content=pdf_bytes,

@@ -1,4 +1,4 @@
-from app.agents.searcher import searcher_node
+from app.agents.searcher import curate_sources, searcher_node
 
 
 def test_searcher_returns_sources(research_state):
@@ -24,3 +24,42 @@ def test_searcher_sets_status_to_writing(research_state):
     state = research_state.model_copy(update={"search_plan": ["LoRA fine-tuning"]})
     result = searcher_node(state)
     assert result["status"] == "writing"
+
+
+def test_search_agent_calls_tools(research_state):
+    state = research_state.model_copy(update={"search_plan": ["LoRA fine-tuning"]})
+    result = searcher_node(state)
+
+    assert result["search_iterations"] >= 1
+    assert any(getattr(message, "type", "") == "tool" for message in result["search_messages"])
+
+
+def test_curator_handles_no_sources(research_state):
+    result = curate_sources(research_state)
+
+    assert result["status"] == "no_sources"
+    assert result["sources"] == []
+    assert result["errors"]
+
+
+def test_curator_falls_back_to_raw_sources(monkeypatch, research_state):
+    from app.agents import searcher as searcher_module
+    from app.state import Source
+
+    raw = Source(
+        title="Fallback paper",
+        authors=["A. Author"],
+        url="https://example.com/fallback",
+        citation_key="",
+    )
+    state = research_state.model_copy(update={"raw_sources": [raw]})
+
+    def bad_parse(_content):
+        raise ValueError("bad json")
+
+    monkeypatch.setattr(searcher_module, "parse_llm_json", bad_parse)
+    result = searcher_module.curate_sources(state)
+
+    assert len(result["sources"]) == 1
+    assert result["sources"][0].citation_key
+    assert result["errors"]

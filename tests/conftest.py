@@ -3,13 +3,17 @@ from unittest.mock import MagicMock, patch
 from typing import Any
 
 import pytest
+from langchain_core.messages import AIMessage
+
 from app.state import Source
 
 
-def make_mock_response(content: str) -> MagicMock:
-    mock_msg = MagicMock()
-    mock_msg.content = content
-    return mock_msg
+def make_mock_response(content: str) -> AIMessage:
+    return AIMessage(content=content)
+
+
+def _prompt_text(messages: list) -> str:
+    return " ".join(str(getattr(m, "content", "")) for m in messages).lower()
 
 
 MOCK_PLANNER_RESPONSE = """{
@@ -91,20 +95,48 @@ MOCK_REVIEWER_RESPONSE = """{
 }"""
 
 
-def mock_llm_invoke(messages: list, **kwargs: Any) -> MagicMock:
-    prompt = " ".join(m.content for m in messages if hasattr(m, "content"))
-    lower = prompt.lower()
+def mock_llm_invoke(messages: list, **kwargs: Any) -> AIMessage:
+    lower = _prompt_text(messages)
 
-    if "search plan" in lower:
-        return make_mock_response(MOCK_PLANNER_RESPONSE)
-    elif "raw sources" in lower:
+    if "research source curator" in lower:
         return make_mock_response(MOCK_SEARCHER_RESPONSE)
-    elif "thebibliography" in lower:
-        return make_mock_response(MOCK_WRITER_RESPONSE)
-    elif "peer reviewer" in lower or "scoring criteria" in lower:
-        return make_mock_response(MOCK_REVIEWER_RESPONSE)
-    else:
+    if "search planning specialist" in lower or "search plan" in lower:
         return make_mock_response(MOCK_PLANNER_RESPONSE)
+    if "thebibliography" in lower or "academic ai research paper writer" in lower:
+        return make_mock_response(MOCK_WRITER_RESPONSE)
+    if "fact-check" in lower:
+        return make_mock_response(MOCK_REVIEWER_RESPONSE)
+    if "style and latex reviewer" in lower:
+        return make_mock_response(MOCK_REVIEWER_RESPONSE)
+    return make_mock_response(MOCK_PLANNER_RESPONSE)
+
+
+def make_search_side_effect():
+    """First turn emits a tool call, second turn says it has enough."""
+    calls = {"reason": 0}
+
+    def side_effect(messages: list, **kwargs: Any) -> AIMessage:
+        lower = _prompt_text(messages)
+
+        if "search agent" in lower:
+            calls["reason"] += 1
+            if calls["reason"] == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "arxiv_search",
+                        "args": {"query": "LoRA fine-tuning", "max_results": 5},
+                        "id": "call_search_1",
+                    }],
+                )
+            return AIMessage(content="Coverage looks sufficient.")
+
+        if "research source curator" in lower:
+            return make_mock_response(MOCK_SEARCHER_RESPONSE)
+
+        return make_mock_response("{}")
+
+    return side_effect
 
 
 MOCK_SOURCE = Source(
@@ -127,24 +159,38 @@ def mock_search_tools():
 
 
 @pytest.fixture(autouse=True)
+def fast_settings(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "compile_pdfs", False)
+    monkeypatch.setattr(settings, "search_max_iterations", 3)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def mock_mistral():
-    patches = (
-        patch("app.agents.planner.ChatMistralAI"),
-        patch("app.agents.searcher.ChatMistralAI"),
-        patch("app.agents.writer.ChatMistralAI"),
-        patch("app.agents.reviewer.ChatMistralAI"),
-    )
+    side_effects = {
+        "app.agents.planner": mock_llm_invoke,
+        "app.agents.searcher": make_search_side_effect(),
+        "app.agents.writer": mock_llm_invoke,
+        "app.agents.reviewer": mock_llm_invoke,
+    }
+
     with contextlib.ExitStack() as stack:
-        mocks = [stack.enter_context(p) for p in patches]
-        for mock in mocks:
-            instance = mock.return_value
-            instance.invoke = MagicMock(side_effect=mock_llm_invoke)
-        yield mocks[0]
+        mocks: dict[str, Any] = {}
+        for module, side_effect in side_effects.items():
+            mock_cls = stack.enter_context(patch(f"{module}.ChatMistralAI"))
+            instance = mock_cls.return_value
+            instance.invoke = MagicMock(side_effect=side_effect)
+            instance.bind_tools = MagicMock(return_value=instance)
+            mocks[module] = mock_cls
+        yield mocks
 
 
 @pytest.fixture
 def research_state():
     from app.state import ResearchState
+
     return ResearchState(
         topic="LoRA fine-tuning for large language models",
         max_budget=0.50,

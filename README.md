@@ -16,14 +16,53 @@ End-to-end AI research system: accepts a topic, searches ArXiv/OpenAlex/Exa via 
 
 ![System Architecture](system_diagram.png)
 
-### Agent Pipeline
+### Multi-Agent Topology
 
-| Agent | Role |
-|-------|------|
-| **Planner** | Generates focused search queries from the topic via Mistral |
-| **Searcher** | Queries ArXiv, OpenAlex, Exa; deduplicates; curates with Mistral; respects `max_budget` |
-| **Writer** | Produces self-contained LaTeX paper with `\documentclass`, `\thebibliography`, auto-fixes missing boilerplate |
-| **Reviewer** | Deep fact-check (citations, source fidelity, structure, writing, LaTeX) → score 0–100 |
+```
+                         ┌─────────────┐
+                         │   Planner   │
+                         └──────┬──────┘
+                                ▼
+                    ┌───────────────────────┐
+                    │     Search Agent      │
+                    │  ReAct tool loop      │
+                    │  ArXiv/OpenAlex/Exa   │
+                    └──────────┬────────────┘
+                               ▼
+                    ┌───────────────────────┐
+                    │     Writer Agent      │
+                    │  draft → compile →    │
+                    │  repair (max 3)       │
+                    └──────────┬────────────┘
+                               ▼
+              ┌─────────────────────────────────┐
+              │          Review Team            │
+              │  citation ─┐                    │
+              │  fact ─────┼──► aggregator      │
+              │  style ────┘                    │
+              └──────────────┬──────────────────┘
+                             ▼
+              score ≥ 80 or revisions exhausted?
+                    │ yes                    │ no
+                    ▼                        ▼
+                   END                Writer (revise)
+```
+
+The top-level graph is deterministic; the workers are agents. The search
+worker chooses its own tools and queries. The writer compiles its own LaTeX and
+repairs compile errors. The review team runs three specialists in parallel and
+aggregates their scores.
+
+| Agent | Type | Responsibility |
+|-------|------|----------------|
+| **Planner** | LLM step | Generates focused search queries and a research direction |
+| **Search agent** | ReAct subgraph | Chooses ArXiv/OpenAlex/Exa, assesses coverage, refines queries, caps at `search_max_iterations` |
+| **Curator** | LLM step | Ranks, deduplicates, and assigns citation keys to the retrieved sources |
+| **Writer agent** | Subgraph | Drafts LaTeX, compiles it, reads the `pdflatex` log, and repairs errors |
+| **Citation checker** | Deterministic | Extracts `\cite`/`\bibitem` keys and flags missing or fabricated citations |
+| **Fact checker** | LLM specialist | Verifies claims against source abstracts |
+| **Style checker** | LLM specialist | Checks structure, writing, and LaTeX correctness |
+| **Review aggregator** | Deterministic | Weights the three reviews into a 0–100 score and merged feedback |
 
 The pipeline loops back to Writer if score < 80 and `revision_count < max_revisions`.
 
@@ -31,9 +70,11 @@ The pipeline loops back to Writer if score < 80 and `revision_count < max_revisi
 
 ## Features
 
-- **Multi-source search** — ArXiv (free), OpenAlex (free), Exa (optional key)
+- **Agentic search** — the search worker decides which of ArXiv/OpenAlex/Exa to call, assesses coverage, and refines queries in a bounded ReAct loop
 - **Budget-aware** — Higher `max_budget` → more queries, more results per source, includes Exa
-- **Self-healing LaTeX** — Auto-fixes missing `\documentclass`, `\begin{document}`, `\maketitle` (before abstract), `\end{document}`
+- **Self-repairing LaTeX** — the writer agent compiles its draft, feeds `pdflatex` errors back into a repair loop (up to 3 attempts), and auto-fixes missing boilerplate
+- **Parallel review team** — citation, fact, and style specialists run concurrently; the aggregator weights their scores 40/25/35
+- **Postgres checkpointing** — every graph step is checkpointed; `thread_id` is a real resumable run ID
 - **Smart JSON parsing** — Handles invalid backslash escapes, trailing commas, markdown fences from LLM output
 - **Real-time SSE streaming** — `/research/run/stream` pushes planner → searcher → writer → reviewer progress to the UI
 - **PDF compilation** — Docker container runs `pdflatex` 3× for correct citation cross-references
@@ -50,7 +91,7 @@ The pipeline loops back to Writer if score < 80 and `revision_count < max_revisi
 | Layer | Technology |
 |-------|-----------|
 | **Backend** | Python 3.12, FastAPI, LangGraph, LangChain-MistralAI |
-| **Database** | PostgreSQL 16 (async via asyncpg + SQLAlchemy) |
+| **Database** | PostgreSQL 16 (async via asyncpg + SQLAlchemy; LangGraph Postgres checkpointer via psycopg) |
 | **PDF** | TeX Live (pdflatex ×3 passes) |
 | **Frontend** | React 19, Vite, Tailwind CSS v3, motion, Phosphor Icons |
 | **LLM** | Mistral-small-2506 (via Mistral AI API) |
@@ -213,6 +254,12 @@ sudo certbot renew --dry-run
 | `MAX_BUDGET_PER_RUN` | `0.50` | Default search budget |
 | `MAX_REVISIONS` | `3` | Max revision cycles |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
+| `CHECKPOINTING_ENABLED` | `true` | Use the Postgres checkpointer (falls back to in-memory if unavailable) |
+| `CHECKPOINT_POOL_MAX_SIZE` | `10` | Max connections in the checkpoint pool |
+| `SEARCH_MAX_ITERATIONS` | `3` | Max tool-calling rounds for the search agent |
+| `MAX_SOURCES_PER_RUN` | `20` | Hard cap on curated sources |
+| `MAX_COMPILE_ATTEMPTS` | `3` | Max writer compile/repair attempts |
+| `COMPILE_PDFS` | `true` | Compile inside the writer agent (skipped automatically if `pdflatex` is absent) |
 
 ### Frontend (Vercel env vars)
 
