@@ -60,13 +60,15 @@ You should see the `add parallel search and run budgets on DeepSeek` commit.
 ```bash
 cd /opt/multi-agent
 STAMP=$(date +%F-%H%M)
+BACKUP_DIR="$HOME/backups/multiagent-$STAMP"
+mkdir -p "$BACKUP_DIR"
 
-cp .env.prod .env.prod.bak.$STAMP
+cp .env.prod "$BACKUP_DIR/env.prod.bak"
 
 docker compose -f docker-compose.prod.yml exec -T db \
-  pg_dump -U agent -d agent_checkpoints > db-$STAMP.sql
+  pg_dump -U agent -d agent_checkpoints > "$BACKUP_DIR/db.sql"
 
-ls -lh .env.prod.bak.$STAMP db-$STAMP.sql
+ls -lh "$BACKUP_DIR"
 ```
 
 Also take an OCI boot-volume backup from the console:
@@ -212,16 +214,24 @@ git checkout <previous-good-commit>
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-If the problem is configuration only, restore `.env.prod.bak.*` and restart.
+If the problem is configuration only, restore the env backup and restart.
 Restore the SQL dump only if data was corrupted; it overwrites current data:
 
 ```bash
+BACKUP_DIR="$HOME/backups/multiagent-YYYY-MM-DD-HHMM"
+
+cp "$BACKUP_DIR/env.prod.bak" .env.prod
+chmod 600 .env.prod
+
 docker compose -f docker-compose.prod.yml stop agent
-cat db-YYYY-MM-DD-HHMM.sql | \
+cat "$BACKUP_DIR/db.sql" | \
   docker compose -f docker-compose.prod.yml exec -T db \
   psql -U agent -d agent_checkpoints
 docker compose -f docker-compose.prod.yml start agent
 ```
+
+Keep backups outside the repository so a broad `git add` can never commit
+secrets or user data.
 
 ---
 

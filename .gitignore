@@ -1,6 +1,11 @@
 .env
 .env.prod
+.env.prod.bak.*
 .env.local
+
+# Local deploy backups must never be committed
+db-*.sql
+.last-deploy-stamp
 __pycache__/
 *.pyc
 
