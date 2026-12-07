@@ -1,12 +1,12 @@
 import re
+import time
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_mistralai import ChatMistralAI
 from langgraph.graph import END, START, StateGraph
 
-from app.config import settings
 from app.json_utils import parse_llm_json
+from app.llm import elapsed_ms, get_llm, stop_reason, usage_cost
 from app.state import AgentResult, AgentReview, ResearchState, ReviewIssue
 
 # ---------------------------------------------------------------------------
@@ -28,12 +28,7 @@ def _extract_keys(pattern: re.Pattern[str], latex: str) -> set[str]:
 
 
 def _source_keys(state: ResearchState) -> set[str]:
-    keys: set[str] = set()
-    for source in state.sources:
-        key = source.get("citation_key", "") if isinstance(source, dict) else source.citation_key
-        if key:
-            keys.add(key)
-    return keys
+    return {source.citation_key for source in state.sources if source.citation_key}
 
 
 def citation_checker(state: ResearchState) -> dict:
@@ -107,7 +102,7 @@ def citation_checker(state: ResearchState) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Fact checker (LLM)
+# Fact and style checkers (LLM)
 # ---------------------------------------------------------------------------
 
 FACT_PROMPT = r"""You are the fact-check agent in a multi-agent review team. Check the paper's claims against the provided source abstracts.
@@ -177,12 +172,7 @@ def _coerce_score(value: Any) -> int:
 
 
 def _run_llm_review(prompt: str, content: str) -> AgentReview:
-    llm = ChatMistralAI(
-        model=settings.mistral_model,
-        api_key=settings.mistral_api_key,
-        temperature=0.1,
-    )
-    msg = llm.invoke([
+    msg = get_llm(0.1).invoke([
         SystemMessage(content=prompt),
         HumanMessage(content=content),
     ])
@@ -201,45 +191,42 @@ def _run_llm_review(prompt: str, content: str) -> AgentReview:
         score=_coerce_score(data.get("score", 0)),
         feedback=str(data.get("feedback", "")),
         issues=issues,
+        cost_usd=usage_cost(msg),
     )
 
 
 def _sources_text(state: ResearchState) -> str:
-    blocks = []
-    for source in state.sources:
-        if isinstance(source, dict):
-            blocks.append(
-                f"Key: {source.get('citation_key', '')}\n"
-                f"Title: {source.get('title', '')}\n"
-                f"Authors: {', '.join(source.get('authors', []))}\n"
-                f"Year: {str(source.get('published_date', ''))[:4]}\n"
-                f"Abstract: {str(source.get('content_snippet', ''))[:400]}"
-            )
-        else:
-            blocks.append(
-                f"Key: {source.citation_key}\n"
-                f"Title: {source.title}\n"
-                f"Authors: {', '.join(source.authors)}\n"
-                f"Year: {source.published_date[:4]}\n"
-                f"Abstract: {source.content_snippet[:400]}"
-            )
-    return "\n\n".join(blocks)
+    return "\n\n".join(
+        f"Key: {source.citation_key}\n"
+        f"Title: {source.title}\n"
+        f"Authors: {', '.join(source.authors)}\n"
+        f"Year: {source.published_date[:4]}\n"
+        f"Abstract: {source.content_snippet[:400]}"
+        for source in state.sources
+    )
+
+
+def _skipped_review(kind: str, reason: str) -> dict:
+    return {
+        f"{kind}_review": AgentReview(
+            score=0,
+            feedback=f"{kind.title()} checker skipped: {reason}",
+            error=reason,
+        ),
+        "agent_trace": [{
+            "agent": f"{kind}_checker",
+            "event": "skipped",
+            "detail": reason,
+        }],
+    }
 
 
 def fact_checker(state: ResearchState) -> dict:
     if not state.latex_content.strip():
-        return {
-            "fact_review": AgentReview(
-                score=0,
-                feedback="No paper to fact-check.",
-                error="empty paper",
-            ),
-            "agent_trace": [{
-                "agent": "fact_checker",
-                "event": "skipped",
-                "detail": "empty paper",
-            }],
-        }
+        return _skipped_review("fact", "empty paper")
+    reason = stop_reason(state)
+    if reason:
+        return _skipped_review("fact", reason)
 
     try:
         review = _run_llm_review(
@@ -267,18 +254,10 @@ def fact_checker(state: ResearchState) -> dict:
 
 def style_checker(state: ResearchState) -> dict:
     if not state.latex_content.strip():
-        return {
-            "style_review": AgentReview(
-                score=0,
-                feedback="No paper to review.",
-                error="empty paper",
-            ),
-            "agent_trace": [{
-                "agent": "style_checker",
-                "event": "skipped",
-                "detail": "empty paper",
-            }],
-        }
+        return _skipped_review("style", "empty paper")
+    reason = stop_reason(state)
+    if reason:
+        return _skipped_review("style", reason)
 
     try:
         review = _run_llm_review(
@@ -309,22 +288,11 @@ def style_checker(state: ResearchState) -> dict:
 WEIGHTS = {"citation": 0.40, "fact": 0.25, "style": 0.35}
 
 
-def _as_review(value: Any) -> AgentReview:
-    if isinstance(value, AgentReview):
-        return value
-    if isinstance(value, dict):
-        try:
-            return AgentReview(**value)
-        except Exception:
-            return AgentReview(error="invalid review payload")
-    return AgentReview(error="missing review")
-
-
 def aggregate_reviews(state: ResearchState) -> dict:
     reviews = {
-        "citation": _as_review(state.citation_review),
-        "fact": _as_review(state.fact_review),
-        "style": _as_review(state.style_review),
+        "citation": state.citation_review,
+        "fact": state.fact_review,
+        "style": state.style_review,
     }
 
     available = {name: review for name, review in reviews.items() if not review.error}
@@ -362,6 +330,7 @@ def aggregate_reviews(state: ResearchState) -> dict:
         "review_dimensions": {name: review.score for name, review in reviews.items()},
         "revision_count": state.revision_count + 1,
         "status": "accepted" if score >= 80 else "revising",
+        "total_cost": state.total_cost + sum(review.cost_usd for review in reviews.values()),
         "agent_trace": [{
             "agent": "review_aggregator",
             "event": "scored",
@@ -399,6 +368,7 @@ def reviewer_node(state: ResearchState) -> dict:
 
     Returns only review-owned fields plus the trace entries added by this run.
     """
+    start = time.perf_counter()
     trace_start = len(state.agent_trace)
     result = _review_team.invoke(state)
 
@@ -412,15 +382,18 @@ def reviewer_node(state: ResearchState) -> dict:
         "style_review",
         "revision_count",
         "status",
+        "total_cost",
     )
     update = {key: result[key] for key in keys if key in result}
     update["agent_trace"] = result.get("agent_trace", [])[trace_start:]
+    update["total_latency_ms"] = state.total_latency_ms + elapsed_ms(start)
 
+    cost = update.get("total_cost", state.total_cost) - state.total_cost
     reviews = [
-        _as_review(update.get(name))
+        update.get(name)
         for name in ("citation_review", "fact_review", "style_review")
     ]
-    errors = [review.error for review in reviews if review.error]
+    errors = [review.error for review in reviews if review and review.error]
     update["agent_results"] = [
         AgentResult(
             agent="review_team",
@@ -430,6 +403,8 @@ def reviewer_node(state: ResearchState) -> dict:
                 f"dimensions={update.get('review_dimensions', {})}"
             ),
             error="; ".join(errors)[:300],
+            cost_usd=cost,
+            latency_ms=elapsed_ms(start),
         )
     ]
     return update

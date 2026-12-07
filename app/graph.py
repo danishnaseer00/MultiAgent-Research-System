@@ -7,11 +7,14 @@ from app.agents.reviewer import reviewer_node
 from app.agents.searcher import searcher_node
 from app.agents.supervisor import route_from_supervisor, supervisor_node
 from app.agents.writer import writer_node
+from app.llm import stop_reason
 from app.state import ResearchState
 
 
 def after_search(state: ResearchState) -> str:
     """Do not hand an empty source set to the writer."""
+    if stop_reason(state):
+        return "stop"
     return "continue" if state.sources else "empty"
 
 
@@ -37,7 +40,7 @@ def build_graph() -> StateGraph:
     builder.add_conditional_edges(
         "searcher",
         after_search,
-        {"continue": "writer", "empty": END},
+        {"continue": "writer", "empty": END, "stop": END},
     )
 
     builder.add_edge("analyst", "writer")

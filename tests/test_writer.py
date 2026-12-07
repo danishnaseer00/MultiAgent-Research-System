@@ -1,5 +1,5 @@
-from app.state import Source
 from app.agents.writer import writer_node
+from app.state import Source
 
 
 def _make_state(state, sources_data):
@@ -92,8 +92,8 @@ def test_writer_trace_is_not_duplicated_on_revision(research_state):
 
 
 def test_writer_repairs_after_compile_failure(monkeypatch, research_state):
-    from app.config import settings
     from app.agents import writer as writer_module
+    from app.config import settings
 
     monkeypatch.setattr(settings, "compile_pdfs", True)
     monkeypatch.setattr(writer_module, "pdflatex_available", lambda: True)

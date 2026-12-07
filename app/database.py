@@ -1,9 +1,8 @@
-import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from sqlalchemy import Column, String, Integer, Text, DateTime, JSON, select, desc
+from sqlalchemy import JSON, Column, DateTime, Integer, String, Text, desc, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
 from app.config import settings
 
@@ -23,7 +22,7 @@ class ResearchRun(Base):
     review_feedback = Column(Text, default="")
     sources = Column(JSON, default=list)
     errors = Column(JSON, default=list)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
 _db_url = settings.database_url.replace("postgresql://", "postgresql+asyncpg://")

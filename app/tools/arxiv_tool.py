@@ -1,19 +1,18 @@
+import re
+
 import arxiv
+
 from app.state import Source
 
 
 def search_arxiv(query: str, max_results: int = 5) -> list[Source]:
     client = arxiv.Client()
-    search = arxiv.Search(
-        query=query,
-        max_results=max_results,
-        sort_by=arxiv.SortCriterion.SubmittedDate,
-        sort_order=arxiv.SortOrder.Descending,
-    )
+    search = arxiv.Search(query=query, max_results=max_results)
 
     sources: list[Source] = []
     for result in client.results(search):
-        citation_key = result.entry_id.rstrip("/").split("/")[-1].replace(".", "_").replace("v", "")
+        tail = result.entry_id.rstrip("/").split("/")[-1]
+        citation_key = re.sub(r"v\d+$", "", tail).replace(".", "_")
         authors = [a.name for a in result.authors]
         sources.append(Source(
             title=result.title,

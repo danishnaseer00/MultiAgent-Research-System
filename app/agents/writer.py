@@ -1,10 +1,11 @@
 import re
+import time
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_mistralai import ChatMistralAI
 from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
+from app.llm import elapsed_ms, get_llm, stop_reason, stopped_status, usage_cost
 from app.state import AgentResult, ResearchState
 from app.tools.latex import compile_latex, pdflatex_available
 
@@ -142,13 +143,19 @@ def _revision_context(state: ResearchState) -> str:
 
 
 def draft_node(state: ResearchState) -> dict:
-    llm = ChatMistralAI(
-        model=settings.mistral_model,
-        api_key=settings.mistral_api_key,
-        temperature=0.2,
-    )
+    reason = stop_reason(state)
+    if reason:
+        return {
+            "status": stopped_status(reason),
+            "stop_reason": reason,
+            "agent_trace": [{
+                "agent": "writer",
+                "event": "stopped",
+                "detail": reason,
+            }],
+        }
 
-    msg = llm.invoke([
+    msg = get_llm(0.2).invoke([
         SystemMessage(content=WRITER_PROMPT),
         HumanMessage(
             content=f"Topic: {state.topic}\n\n"
@@ -166,6 +173,7 @@ def draft_node(state: ResearchState) -> dict:
         "compile_attempts": 0,
         "compile_ok": False,
         "compile_log": "",
+        "total_cost": state.total_cost + usage_cost(msg),
         "agent_trace": [{
             "agent": "writer",
             "event": "draft",
@@ -221,13 +229,18 @@ def compile_node(state: ResearchState) -> dict:
 
 
 def repair_node(state: ResearchState) -> dict:
-    llm = ChatMistralAI(
-        model=settings.mistral_model,
-        api_key=settings.mistral_api_key,
-        temperature=0.0,
-    )
+    reason = stop_reason(state)
+    if reason:
+        return {
+            "stop_reason": reason,
+            "agent_trace": [{
+                "agent": "writer",
+                "event": "repair_skipped",
+                "detail": reason,
+            }],
+        }
 
-    msg = llm.invoke([
+    msg = get_llm(0.0).invoke([
         SystemMessage(content=REPAIR_PROMPT),
         HumanMessage(
             content=f"--- LATEX ---\n{state.latex_content}\n\n"
@@ -239,6 +252,7 @@ def repair_node(state: ResearchState) -> dict:
 
     return {
         "latex_content": latex,
+        "total_cost": state.total_cost + usage_cost(msg),
         "agent_trace": [{
             "agent": "writer",
             "event": "repair",
@@ -247,10 +261,20 @@ def repair_node(state: ResearchState) -> dict:
     }
 
 
+def route_after_draft(state: ResearchState) -> str:
+    return "done" if state.stop_reason else "compile"
+
+
 def route_after_compile(state: ResearchState) -> str:
-    if state.compile_ok or state.compile_attempts >= settings.max_compile_attempts:
+    if state.stop_reason or state.compile_ok:
+        return "done"
+    if state.compile_attempts >= settings.max_compile_attempts:
         return "done"
     return "repair"
+
+
+def route_after_repair(state: ResearchState) -> str:
+    return "done" if state.stop_reason else "compile"
 
 
 def build_writer_agent():
@@ -261,13 +285,21 @@ def build_writer_agent():
     builder.add_node("repair", repair_node)
 
     builder.add_edge(START, "draft")
-    builder.add_edge("draft", "compile")
+    builder.add_conditional_edges(
+        "draft",
+        route_after_draft,
+        {"compile": "compile", "done": END},
+    )
     builder.add_conditional_edges(
         "compile",
         route_after_compile,
         {"repair": "repair", "done": END},
     )
-    builder.add_edge("repair", "compile")
+    builder.add_conditional_edges(
+        "repair",
+        route_after_repair,
+        {"compile": "compile", "done": END},
+    )
 
     return builder.compile()
 
@@ -281,8 +313,29 @@ def writer_node(state: ResearchState) -> dict:
     Returns only writer-owned fields plus the trace entries added by this run,
     so a revision pass does not re-emit the previous pass's trace.
     """
-    trace_start = len(state.agent_trace)
+    start = time.perf_counter()
+    reason = stop_reason(state)
+    if reason:
+        return {
+            "status": stopped_status(reason),
+            "stop_reason": reason,
+            "handoff": None,
+            "agent_results": [
+                AgentResult(
+                    agent="writer",
+                    status="failed",
+                    error=reason,
+                    latency_ms=elapsed_ms(start),
+                )
+            ],
+            "agent_trace": [{
+                "agent": "writer",
+                "event": "stopped",
+                "detail": reason,
+            }],
+        }
 
+    trace_start = len(state.agent_trace)
     try:
         result = _writer_agent.invoke(state)
     except Exception as exc:
@@ -292,7 +345,12 @@ def writer_node(state: ResearchState) -> dict:
             "handoff": None,
             "errors": state.errors + [f"Writer agent failed: {error}"],
             "agent_results": [
-                AgentResult(agent="writer", status="failed", error=error)
+                AgentResult(
+                    agent="writer",
+                    status="failed",
+                    error=error,
+                    latency_ms=elapsed_ms(start),
+                )
             ],
             "agent_trace": [{
                 "agent": "writer",
@@ -308,23 +366,36 @@ def writer_node(state: ResearchState) -> dict:
         "compile_ok",
         "compile_log",
         "errors",
+        "total_cost",
+        "stop_reason",
     )
     update = {key: result[key] for key in keys if key in result}
     update["agent_trace"] = result.get("agent_trace", [])[trace_start:]
     update["handoff"] = None
+    update["total_latency_ms"] = state.total_latency_ms + elapsed_ms(start)
 
+    cost = update.get("total_cost", state.total_cost) - state.total_cost
+    stop = update.get("stop_reason", "")
     compile_ok = bool(update.get("compile_ok"))
-    summary = (
-        f"{len(update.get('latex_content', ''))} chars, "
-        f"compile_attempts={update.get('compile_attempts', 0)}, "
-        f"compile_ok={compile_ok}"
-    )
+    if stop:
+        status, error = "failed", stop
+    elif compile_ok:
+        status, error = "ok", ""
+    else:
+        status, error = "partial", update.get("compile_log", "")[-300:]
+
     update["agent_results"] = [
         AgentResult(
             agent="writer",
-            status="ok" if compile_ok else "partial",
-            summary=summary,
-            error="" if compile_ok else update.get("compile_log", "")[-300:],
+            status=status,
+            summary=(
+                f"{len(update.get('latex_content', ''))} chars, "
+                f"compile_attempts={update.get('compile_attempts', 0)}, "
+                f"compile_ok={compile_ok}"
+            ),
+            error=error,
+            cost_usd=cost,
+            latency_ms=elapsed_ms(start),
         )
     ]
     return update

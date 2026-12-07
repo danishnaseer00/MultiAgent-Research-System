@@ -1,8 +1,10 @@
-from langchain_mistralai import ChatMistralAI
-from langchain_core.messages import SystemMessage, HumanMessage
-from app.config import settings
-from app.state import ResearchState
+import time
+
+from langchain_core.messages import HumanMessage, SystemMessage
+
 from app.json_utils import parse_llm_json
+from app.llm import elapsed_ms, get_llm, stop_reason, usage_cost
+from app.state import AgentResult, ResearchState
 
 PLANNER_PROMPT = """You are an AI research planning specialist. Your job is to take a research topic and produce a structured search plan that will find relevant, citable academic papers.
 
@@ -28,32 +30,59 @@ PLANNER_PROMPT = """You are an AI research planning specialist. Your job is to t
 
 
 def planner_node(state: ResearchState) -> dict:
-    llm = ChatMistralAI(
-        model=settings.mistral_model,
-        api_key=settings.mistral_api_key,
-        temperature=0.1,
-    )
+    start = time.perf_counter()
+    cost = 0.0
+    error = ""
+    status = "ok"
+    reason = stop_reason(state)
 
-    try:
-        msg = llm.invoke([
-            SystemMessage(content=PLANNER_PROMPT),
-            HumanMessage(content=f"Topic: {state.topic}"),
-        ])
-        plan = parse_llm_json(msg.content)
-        queries = plan["queries"]
-        if not isinstance(queries, list) or not queries:
-            raise ValueError("planner returned an empty query list")
-        notes = plan.get("direction", "")
-        errors = state.errors
-    except Exception as exc:
-        # A failed plan should degrade to a broad topic search, not kill the run.
+    if reason:
         queries = [state.topic]
-        notes = f"Planner fallback: {type(exc).__name__}"
-        errors = state.errors + [f"Planning failed: {type(exc).__name__}: {exc}"]
+        notes = f"Planner skipped: {reason}"
+        errors = state.errors
+        status = "partial"
+        error = reason
+    else:
+        try:
+            msg = get_llm(0.1).invoke([
+                SystemMessage(content=PLANNER_PROMPT),
+                HumanMessage(content=f"Topic: {state.topic}"),
+            ])
+            cost = usage_cost(msg)
+            plan = parse_llm_json(msg.content)
+            queries = plan["queries"]
+            if not isinstance(queries, list) or not queries:
+                raise ValueError("planner returned an empty query list")
+            notes = plan.get("direction", "")
+            errors = state.errors
+        except Exception as exc:
+            # A failed plan should degrade to a broad topic search, not kill the run.
+            queries = [state.topic]
+            notes = f"Planner fallback: {type(exc).__name__}"
+            errors = state.errors + [f"Planning failed: {type(exc).__name__}: {exc}"]
+            status = "partial"
+            error = f"{type(exc).__name__}: {exc}"
 
     return {
         "search_plan": queries,
         "notes": notes,
         "status": "searching",
         "errors": errors,
+        "total_cost": state.total_cost + cost,
+        "total_latency_ms": state.total_latency_ms + elapsed_ms(start),
+        "agent_results": [
+            AgentResult(
+                agent="planner",
+                status=status,
+                summary=f"{len(queries)} queries",
+                error=error,
+                cost_usd=cost,
+                latency_ms=elapsed_ms(start),
+            )
+        ],
+        "agent_trace": [{
+            "agent": "planner",
+            "event": "planned" if status == "ok" else "fallback",
+            "detail": f"{len(queries)} queries",
+        }],
     }

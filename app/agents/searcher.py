@@ -1,46 +1,19 @@
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
-from langchain_mistralai import ChatMistralAI
 from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
 from app.json_utils import parse_llm_json
+from app.llm import elapsed_ms, get_llm, stop_reason, stopped_status, usage_cost
 from app.state import AgentResult, ResearchState, Source
 from app.tools.arxiv_tool import search_arxiv
 from app.tools.exa_tool import search_exa
 from app.tools.openalex_tool import search_openalex
-
-_SOURCE_TYPE_ALIASES = {
-    "icml": "arxiv",
-    "neurips": "arxiv",
-    "nips": "arxiv",
-    "acl": "arxiv",
-    "emnlp": "arxiv",
-    "cvpr": "arxiv",
-    "iclr": "arxiv",
-    "aaai": "arxiv",
-    "ijcai": "arxiv",
-    "kdd": "arxiv",
-    "sigmod": "arxiv",
-    "vldb": "arxiv",
-    "osdi": "arxiv",
-    "nsdi": "arxiv",
-    "sosp": "arxiv",
-    "asplos": "arxiv",
-    "pldi": "arxiv",
-    "eurosys": "arxiv",
-    "arxiv": "arxiv",
-    "openalex": "openalex",
-    "exa": "exa",
-}
-
-
-def _normalize_source_type(raw: str) -> str:
-    key = (raw or "web").lower().strip().rstrip(".")
-    return _SOURCE_TYPE_ALIASES.get(key, "web")
 
 
 def _source_key(source: Source) -> str:
@@ -100,7 +73,8 @@ have three tools:
 - exa_search(query, max_results)  (may return nothing if no API key is set)
 
 ## How to work
-1. Start with the planned queries provided by the planner.
+1. The first planned queries were already fetched in parallel and are listed as
+   "Already collected". Assess that coverage before searching again.
 2. After each batch of results, assess coverage: methods, applications, surveys,
    benchmarks, and recent work.
 3. If coverage is weak, call more tools with refined or different queries.
@@ -180,17 +154,71 @@ def _search_context(state: ResearchState) -> str:
 
 
 # ---------------------------------------------------------------------------
-# ReAct nodes
+# Parallel fan-out and ReAct nodes
 # ---------------------------------------------------------------------------
+
+def fan_out(state: ResearchState) -> dict:
+    """Fetch the first planned queries from all providers concurrently.
+
+    The LLM still owns later refinement. This just removes the serial
+    query-by-query warm-up from the critical path.
+    """
+    if state.search_round > 0 or not state.search_plan or stop_reason(state):
+        return {}
+
+    per_query, query_limit, include_exa = _search_intensity(state.max_budget)
+    limit = min(query_limit, settings.search_fanout_queries)
+    queries = state.search_plan[:limit]
+    providers = [search_arxiv, search_openalex]
+    if include_exa and settings.exa_api_key:
+        providers.append(search_exa)
+
+    jobs = [(provider, query) for query in queries for provider in providers]
+    if not jobs:
+        return {}
+
+    max_results = min(per_query, 3)
+
+    def run(job: tuple[Any, str]) -> tuple[list[Source], str]:
+        provider, query = job
+        try:
+            return provider(query, max_results=max_results), ""
+        except Exception as exc:
+            return [], f"{provider.__name__} failed: {type(exc).__name__}: {exc}"
+
+    with ThreadPoolExecutor(
+        max_workers=min(settings.max_search_workers, len(jobs))
+    ) as pool:
+        results = list(pool.map(run, jobs))
+
+    found = [source for batch, _ in results for source in batch]
+    errors = [error for _, error in results if error]
+
+    return {
+        "raw_sources": _deduplicate(state.raw_sources + found),
+        "errors": state.errors + errors,
+        "agent_trace": [{
+            "agent": "search_fanout",
+            "event": "fetched",
+            "detail": f"{len(found)} results from {len(jobs)} parallel calls",
+        }],
+    }
+
 
 def search_reason(state: ResearchState) -> dict:
     """The LLM decides which tool to call next, or says it has enough."""
-    llm = ChatMistralAI(
-        model=settings.mistral_model,
-        api_key=settings.mistral_api_key,
-        temperature=0.1,
-    ).bind_tools(SEARCH_TOOLS)
+    reason = stop_reason(state)
+    if reason:
+        return {
+            "search_messages": [AIMessage(content=f"Search stopped: {reason}")],
+            "agent_trace": [{
+                "agent": "search_agent",
+                "event": "stopped",
+                "detail": reason,
+            }],
+        }
 
+    llm = get_llm(0.1, tools=SEARCH_TOOLS)
     messages = [
         SystemMessage(content=SEARCH_AGENT_PROMPT),
         HumanMessage(content=_search_context(state)),
@@ -200,6 +228,7 @@ def search_reason(state: ResearchState) -> dict:
 
     return {
         "search_messages": [response],
+        "total_cost": state.total_cost + usage_cost(response),
         "agent_trace": [{
             "agent": "search_agent",
             "event": "reason",
@@ -208,53 +237,68 @@ def search_reason(state: ResearchState) -> dict:
     }
 
 
+def _execute_call(call: dict) -> tuple[ToolMessage, list[Source], str, str]:
+    name = call.get("name", "")
+    args = call.get("args", {}) or {}
+    tool_fn = _TOOL_REGISTRY.get(name)
+    found: list[Source] = []
+    error = ""
+
+    if tool_fn is None:
+        content = json.dumps({"error": f"unknown tool: {name}"})
+        error = f"search tool '{name}' is not registered"
+    else:
+        try:
+            content = tool_fn.invoke(args)
+            for item in json.loads(content):
+                try:
+                    found.append(Source(**item))
+                except Exception:
+                    continue
+        except Exception as exc:
+            content = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+            error = f"{name} failed: {type(exc).__name__}: {exc}"
+
+    message = ToolMessage(
+        content=content,
+        tool_call_id=call.get("id", ""),
+        name=name,
+    )
+    return message, found, error, name
+
+
 def execute_search_tools(state: ResearchState) -> dict:
-    """Execute the tool calls from the last AI message and feed results back."""
+    """Execute the tool calls from the last AI message concurrently."""
     last = state.search_messages[-1] if state.search_messages else None
     calls = getattr(last, "tool_calls", []) or []
 
-    tool_messages: list[ToolMessage] = []
-    new_sources: list[Source] = []
-    trace: list[dict[str, Any]] = []
-    tool_errors: list[str] = []
+    if calls:
+        with ThreadPoolExecutor(
+            max_workers=min(settings.max_search_workers, len(calls))
+        ) as pool:
+            results = list(pool.map(_execute_call, calls))
+    else:
+        results = []
 
-    for call in calls:
-        name = call.get("name", "")
-        args = call.get("args", {}) or {}
-        tool_fn = _TOOL_REGISTRY.get(name)
-
-        if tool_fn is None:
-            content = json.dumps({"error": f"unknown tool: {name}"})
-            tool_errors.append(f"search tool '{name}' is not registered")
-        else:
-            try:
-                content = tool_fn.invoke(args)
-                for item in json.loads(content):
-                    try:
-                        new_sources.append(Source(**item))
-                    except Exception:
-                        continue
-            except Exception as exc:
-                content = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
-                tool_errors.append(f"{name} failed: {type(exc).__name__}: {exc}")
-
-        tool_messages.append(ToolMessage(
-            content=content,
-            tool_call_id=call.get("id", ""),
-            name=name,
-        ))
-        trace.append({"agent": "search_agent", "event": "tool", "detail": name})
+    tool_messages = [message for message, _, _, _ in results]
+    new_sources = [source for _, sources, _, _ in results for source in sources]
+    tool_errors = [error for _, _, error, _ in results if error]
 
     return {
         "search_messages": tool_messages,
         "raw_sources": _deduplicate(state.raw_sources + new_sources),
         "search_iterations": state.search_iterations + 1,
         "errors": state.errors + tool_errors,
-        "agent_trace": trace,
+        "agent_trace": [
+            {"agent": "search_agent", "event": "tool", "detail": name}
+            for _, _, _, name in results
+        ],
     }
 
 
 def route_after_reason(state: ResearchState) -> str:
+    if stop_reason(state):
+        return "curate"
     if state.search_iterations >= settings.search_max_iterations:
         return "curate"
 
@@ -262,6 +306,14 @@ def route_after_reason(state: ResearchState) -> str:
     if getattr(last, "tool_calls", None):
         return "tools"
     return "curate"
+
+
+def _fallback_sources(raw: list[Source]) -> list[Source]:
+    curated = _deduplicate(raw)[: settings.max_sources_per_run]
+    for index, source in enumerate(curated, start=1):
+        if not source.citation_key:
+            source.citation_key = f"source_{index}"
+    return curated
 
 
 def curate_sources(state: ResearchState) -> dict:
@@ -279,59 +331,66 @@ def curate_sources(state: ResearchState) -> dict:
         }
 
     raw = state.raw_sources
-    source_text = "\n\n".join(
-        f"[{i}] Title: {s.title}\nAuthors: {', '.join(s.authors)}\n"
-        f"URL: {s.url}\nDate: {s.published_date}\nAbstract: {s.content_snippet[:300]}"
-        for i, s in enumerate(raw)
-    )
-
+    cost = 0.0
     errors = state.errors
-    try:
-        llm = ChatMistralAI(
-            model=settings.mistral_model,
-            api_key=settings.mistral_api_key,
-            temperature=0.1,
+    reason = stop_reason(state)
+
+    if reason:
+        curated = _fallback_sources(raw)
+        notes = f"Curator skipped: {reason}"
+        event = "skipped"
+    else:
+        source_text = "\n\n".join(
+            f"[{i}] Title: {s.title}\nAuthors: {', '.join(s.authors)}\n"
+            f"URL: {s.url}\nDate: {s.published_date}\nAbstract: {s.content_snippet[:300]}"
+            for i, s in enumerate(raw)
         )
-        msg = llm.invoke([
-            SystemMessage(content=CURATOR_PROMPT),
-            HumanMessage(content=f"Topic: {state.topic}\n\nRaw sources:\n{source_text}"),
-        ])
-        parsed = parse_llm_json(msg.content)
+        try:
+            msg = get_llm(0.1).invoke([
+                SystemMessage(content=CURATOR_PROMPT),
+                HumanMessage(content=f"Topic: {state.topic}\n\nRaw sources:\n{source_text}"),
+            ])
+            cost = usage_cost(msg)
+            parsed = parse_llm_json(msg.content)
+            items = parsed.get("sources", [])
 
-        curated: list[Source] = []
-        for item in parsed.get("sources", []):
-            if not isinstance(item, dict):
-                continue
-            try:
-                source = Source(**item)
-            except Exception:
-                continue
-            source.source_type = _normalize_source_type(source.source_type)
-            if not source.citation_key:
-                source.citation_key = f"source_{len(curated) + 1}"
-            curated.append(source)
+            curated = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    source = Source(**item)
+                except Exception:
+                    continue
+                source.source_type = source.source_type or "web"
+                if not source.citation_key:
+                    source.citation_key = f"source_{len(curated) + 1}"
+                curated.append(source)
 
-        curated = _deduplicate(curated)[: settings.max_sources_per_run]
-        if not curated:
-            raise ValueError("curator returned no valid sources")
+            curated = _deduplicate(curated)[: settings.max_sources_per_run]
+            if items and not curated:
+                raise ValueError("curator returned no valid sources")
 
-        notes = parsed.get("notes", "")
-        event = "curated"
-    except Exception as exc:
-        # Do not lose an entire run because the curator returned bad JSON.
-        curated = _deduplicate(raw)[: settings.max_sources_per_run]
-        for index, source in enumerate(curated, start=1):
-            if not source.citation_key:
-                source.citation_key = f"source_{index}"
-        notes = f"Curator fallback: {type(exc).__name__}"
-        errors = state.errors + [f"Source curation failed: {type(exc).__name__}: {exc}"]
-        event = "fallback"
+            notes = parsed.get("notes", "")
+            event = "curated" if curated else "empty"
+        except Exception as exc:
+            # Do not lose an entire run because the curator returned bad JSON.
+            curated = _fallback_sources(raw)
+            notes = f"Curator fallback: {type(exc).__name__}"
+            errors = state.errors + [f"Source curation failed: {type(exc).__name__}: {exc}"]
+            event = "fallback"
+
+    if not curated:
+        # The curator rejected every result as irrelevant. Keep an honest
+        # no_sources stop instead of writing from off-topic material.
+        errors = errors + ["Source curation found no relevant sources"]
 
     return {
         "sources": curated,
         "notes": (state.notes + "\n\n" + notes).strip(),
-        "status": "writing",
+        "status": "writing" if curated else "no_sources",
         "errors": errors,
+        "total_cost": state.total_cost + cost,
         "agent_trace": [{
             "agent": "curator",
             "event": event,
@@ -343,11 +402,13 @@ def curate_sources(state: ResearchState) -> dict:
 def build_search_agent():
     builder = StateGraph(ResearchState)
 
+    builder.add_node("fan_out", fan_out)
     builder.add_node("reason", search_reason)
     builder.add_node("tools", execute_search_tools)
     builder.add_node("curate", curate_sources)
 
-    builder.add_edge(START, "reason")
+    builder.add_edge(START, "fan_out")
+    builder.add_edge("fan_out", "reason")
     builder.add_conditional_edges(
         "reason",
         route_after_reason,
@@ -370,6 +431,28 @@ def searcher_node(state: ResearchState) -> dict:
     top-level ``operator.add`` reducer does not duplicate earlier entries.
     A supervisor repair round starts with a fresh ReAct transcript.
     """
+    start = time.perf_counter()
+    reason = stop_reason(state)
+    if reason:
+        return {
+            "status": stopped_status(reason),
+            "stop_reason": reason,
+            "handoff": None,
+            "agent_results": [
+                AgentResult(
+                    agent="search_agent",
+                    status="failed",
+                    error=reason,
+                    latency_ms=elapsed_ms(start),
+                )
+            ],
+            "agent_trace": [{
+                "agent": "search_agent",
+                "event": "stopped",
+                "detail": reason,
+            }],
+        }
+
     is_repair = bool(state.handoff and state.handoff.to == "searcher")
     agent_state = (
         state.model_copy(update={"search_messages": [], "search_iterations": 0})
@@ -387,7 +470,12 @@ def searcher_node(state: ResearchState) -> dict:
             "handoff": None,
             "errors": state.errors + [f"Search agent failed: {error}"],
             "agent_results": [
-                AgentResult(agent="search_agent", status="failed", error=error)
+                AgentResult(
+                    agent="search_agent",
+                    status="failed",
+                    error=error,
+                    latency_ms=elapsed_ms(start),
+                )
             ],
             "agent_trace": [{
                 "agent": "search_agent",
@@ -404,14 +492,25 @@ def searcher_node(state: ResearchState) -> dict:
         "search_messages",
         "search_iterations",
         "raw_sources",
+        "total_cost",
     )
     update = {key: result[key] for key in keys if key in result}
     update["agent_trace"] = result.get("agent_trace", [])[trace_start:]
     update["handoff"] = None
+    update["total_latency_ms"] = state.total_latency_ms + elapsed_ms(start)
+
+    total_cost = update.get("total_cost", state.total_cost)
+    cost = total_cost - state.total_cost
+    reason = "budget" if 0 < state.max_budget <= total_cost else stop_reason(state)
+    if reason:
+        update["status"] = stopped_status(reason)
+        update["stop_reason"] = reason
 
     sources = update.get("sources", [])
     new_errors = update.get("errors", [])[len(state.errors):]
-    if not sources:
+    if reason:
+        status, error = "failed", reason
+    elif not sources:
         status, error = "failed", (new_errors[-1] if new_errors else "no sources found")
     elif new_errors:
         status, error = "partial", new_errors[-1]
@@ -427,6 +526,8 @@ def searcher_node(state: ResearchState) -> dict:
                 f"iterations={update.get('search_iterations', 0)}"
             ),
             error=error,
+            cost_usd=cost,
+            latency_ms=elapsed_ms(start),
         )
     ]
     return update

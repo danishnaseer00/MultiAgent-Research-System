@@ -1,8 +1,9 @@
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_mistralai import ChatMistralAI
+import time
 
-from app.config import settings
+from langchain_core.messages import HumanMessage, SystemMessage
+
 from app.json_utils import parse_llm_json
+from app.llm import elapsed_ms, get_llm, stop_reason, stopped_status, usage_cost
 from app.state import AgentResult, ClaimFinding, ResearchState
 
 ANALYST_PROMPT = r"""You are the claim analyst in a multi-agent research system. You do not rewrite the paper. You audit its factual claims against the provided sources and produce precise, source-grounded repair instructions for the writer.
@@ -76,13 +77,21 @@ def _format_notes(findings: list[ClaimFinding], summary: str) -> str:
 
 def analyst_node(state: ResearchState) -> dict:
     """Verify flagged claims and produce repair notes for the writer."""
+    start = time.perf_counter()
+
     if not state.latex_content.strip():
         return {
             "analyst_notes": "No paper to analyze.",
             "claims": [],
             "handoff": None,
+            "total_latency_ms": state.total_latency_ms + elapsed_ms(start),
             "agent_results": [
-                AgentResult(agent="analyst", status="failed", error="empty paper")
+                AgentResult(
+                    agent="analyst",
+                    status="failed",
+                    error="empty paper",
+                    latency_ms=elapsed_ms(start),
+                )
             ],
             "agent_trace": [{
                 "agent": "analyst",
@@ -91,15 +100,35 @@ def analyst_node(state: ResearchState) -> dict:
             }],
         }
 
+    reason = stop_reason(state)
+    if reason:
+        return {
+            "analyst_notes": f"Analyst skipped: {reason}",
+            "claims": [],
+            "status": stopped_status(reason),
+            "stop_reason": reason,
+            "handoff": None,
+            "total_latency_ms": state.total_latency_ms + elapsed_ms(start),
+            "agent_results": [
+                AgentResult(
+                    agent="analyst",
+                    status="failed",
+                    error=reason,
+                    latency_ms=elapsed_ms(start),
+                )
+            ],
+            "agent_trace": [{
+                "agent": "analyst",
+                "event": "skipped",
+                "detail": reason,
+            }],
+        }
+
+    cost = 0.0
     error = ""
     status = "ok"
     try:
-        llm = ChatMistralAI(
-            model=settings.mistral_model,
-            api_key=settings.mistral_api_key,
-            temperature=0.0,
-        )
-        msg = llm.invoke([
+        msg = get_llm(0.0).invoke([
             SystemMessage(content=ANALYST_PROMPT),
             HumanMessage(
                 content=f"Topic: {state.topic}\n\n"
@@ -108,6 +137,7 @@ def analyst_node(state: ResearchState) -> dict:
                         f"--- PAPER ---\n{state.latex_content}"
             ),
         ])
+        cost = usage_cost(msg)
         data = parse_llm_json(msg.content)
 
         findings: list[ClaimFinding] = []
@@ -127,18 +157,20 @@ def analyst_node(state: ResearchState) -> dict:
         error = f"{type(exc).__name__}: {exc}"
         status = "partial"
 
-    notes = _format_notes(findings, summary)
-
     return {
-        "analyst_notes": notes,
+        "analyst_notes": _format_notes(findings, summary),
         "claims": findings,
         "handoff": None,
+        "total_cost": state.total_cost + cost,
+        "total_latency_ms": state.total_latency_ms + elapsed_ms(start),
         "agent_results": [
             AgentResult(
                 agent="analyst",
                 status=status,
                 summary=f"{len(findings)} claims checked",
                 error=error,
+                cost_usd=cost,
+                latency_ms=elapsed_ms(start),
             )
         ],
         "agent_trace": [{

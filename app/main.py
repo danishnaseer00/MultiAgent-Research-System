@@ -117,7 +117,7 @@ origins = [s.strip() for s in settings.cors_origins.split(",") if s.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins or ["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -127,8 +127,10 @@ app.add_middleware(
 async def health():
     return {
         "status": "ok",
-        "model": settings.mistral_model,
+        "model": settings.deepseek_model,
         "human_approval": settings.human_approval,
+        "max_budget_per_run": settings.max_budget_per_run,
+        "max_run_seconds": settings.max_run_seconds,
     }
 
 
@@ -147,10 +149,37 @@ class ResearchResponse(BaseModel):
     review_feedback: str
     sources: list[dict]
     errors: list[str]
+    total_cost: float = 0.0
+    total_latency_ms: float = 0.0
+    stop_reason: str = ""
 
 
 def _sources_payload(sources) -> list[dict]:
     return [s.model_dump() if hasattr(s, "model_dump") else s for s in sources]
+
+
+def _initial_state(req: ResearchRequest) -> ResearchState:
+    # The request may lower the run budget but never raise or disable the
+    # server-side caps, so a public caller cannot turn off cost enforcement.
+    budget = req.max_budget if req.max_budget > 0 else settings.max_budget_per_run
+    if settings.max_budget_per_run > 0:
+        budget = min(budget, settings.max_budget_per_run)
+
+    return ResearchState(
+        topic=req.topic,
+        max_budget=budget,
+        max_revisions=max(0, min(req.max_revisions, settings.max_revisions)),
+        max_search_rounds=settings.max_search_rounds,
+        max_analyst_rounds=settings.max_analyst_rounds,
+    )
+
+
+def _coerce_state(result) -> ResearchState:
+    if isinstance(result, dict):
+        return ResearchState(**{
+            key: value for key, value in result.items() if key != "__interrupt__"
+        })
+    return result
 
 
 def _to_response(thread_id: str, state: ResearchState) -> ResearchResponse:
@@ -163,6 +192,9 @@ def _to_response(thread_id: str, state: ResearchState) -> ResearchResponse:
         review_feedback=state.review_feedback,
         sources=_sources_payload(state.sources),
         errors=state.errors,
+        total_cost=state.total_cost,
+        total_latency_ms=state.total_latency_ms,
+        stop_reason=state.stop_reason,
     )
 
 
@@ -187,23 +219,16 @@ async def run_research(req: ResearchRequest):
         "configurable": {"thread_id": thread_id},
     }
 
-    initial = ResearchState(
-        topic=req.topic,
-        max_budget=req.max_budget,
-        max_revisions=req.max_revisions,
-        max_search_rounds=settings.max_search_rounds,
-        max_analyst_rounds=settings.max_analyst_rounds,
-    )
+    initial = _initial_state(req)
 
     result = await app.graph.ainvoke(initial, config)
 
     if isinstance(result, dict):
         interrupted = "__interrupt__" in result
-        result = ResearchState(**{
-            key: value for key, value in result.items() if key != "__interrupt__"
-        })
     else:
         interrupted = False
+
+    result = _coerce_state(result)
 
     if interrupted:
         result.status = "awaiting_approval"
@@ -224,13 +249,7 @@ def _interrupt_payload(step: dict) -> dict:
 async def run_research_stream(req: ResearchRequest):
     thread_id = str(uuid.uuid4())[:8]
     config = {"configurable": {"thread_id": thread_id}}
-    initial = ResearchState(
-        topic=req.topic,
-        max_budget=req.max_budget,
-        max_revisions=req.max_revisions,
-        max_search_rounds=settings.max_search_rounds,
-        max_analyst_rounds=settings.max_analyst_rounds,
-    )
+    initial = _initial_state(req)
 
     def _sse(event_type: str, data: dict) -> str:
         return f"data: {json.dumps({'type': event_type, **data})}\n\n"
@@ -291,7 +310,7 @@ async def run_research_stream(req: ResearchRequest):
 
                     elif node_name == "searcher":
                         sources_raw = output.get("sources", [])
-                        sources = [s.model_dump() if hasattr(s, "model_dump") else s for s in sources_raw]
+                        sources = _sources_payload(sources_raw)
                         if not seen["searcher"]:
                             seen["searcher"] = True
                             yield _sse("sources", {"sources": sources})
@@ -326,7 +345,7 @@ async def run_research_stream(req: ResearchRequest):
                         yield _sse("status", {"message": f"Supervisor: {detail}"})
 
             sources = accumulated.get("sources", [])
-            sources_dict = [s.model_dump() if hasattr(s, "model_dump") else s for s in sources]
+            sources_dict = _sources_payload(sources)
 
             # Persist before emitting "complete". If the client closes the
             # stream immediately, the run still lands in history.
@@ -352,6 +371,9 @@ async def run_research_stream(req: ResearchRequest):
                     "latex_content": accumulated.get("latex_content", ""),
                     "sources": sources_dict,
                     "errors": accumulated.get("errors", []),
+                    "total_cost": accumulated.get("total_cost", 0.0),
+                    "total_latency_ms": accumulated.get("total_latency_ms", 0.0),
+                    "stop_reason": accumulated.get("stop_reason", ""),
                 }
             })
 
@@ -397,9 +419,7 @@ async def approve_research(thread_id: str, req: ApprovalRequest):
         ) from exc
 
     if isinstance(result, dict):
-        result = ResearchState(**{
-            key: value for key, value in result.items() if key != "__interrupt__"
-        })
+        result = _coerce_state(result)
 
     await _persist_state(thread_id, result)
     return _to_response(thread_id, result)

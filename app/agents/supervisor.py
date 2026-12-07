@@ -1,3 +1,4 @@
+from app.llm import stop_reason, stopped_status
 from app.state import AgentResult, AgentReview, Handoff, ResearchState
 
 _MAX_ISSUES = 5
@@ -61,7 +62,6 @@ def _source_handoff(state: ResearchState) -> Handoff:
         to="searcher",
         objective=objective,
         reason="source_gap",
-        context_refs=[f"source:{s.citation_key}" for s in state.sources if s.citation_key],
         done_when="Each flagged citation is either backed by a retrieved source or removed from the paper.",
     )
 
@@ -80,7 +80,6 @@ def _analyst_handoff(state: ResearchState) -> Handoff:
         to="analyst",
         objective=objective,
         reason="claim_gap",
-        context_refs=[issue.location for issue in state.fact_review.issues if issue.location],
         done_when="Every major factual claim is marked supported, overstated, or unsupported with a fix.",
     )
 
@@ -100,7 +99,6 @@ def _writer_handoff(state: ResearchState) -> Handoff:
         to="writer",
         objective=objective,
         reason="prose_gap",
-        context_refs=[issue.location for issue in state.review_issues if issue.location],
         done_when="The review findings are resolved and the paper still compiles.",
     )
 
@@ -140,15 +138,21 @@ def supervisor_node(state: ResearchState) -> dict:
     """
     score = state.review_score
 
-    if score >= 80 or state.revision_count >= state.max_revisions:
-        accepted = score >= 80
-        reason = "score" if accepted else "max_revisions"
+    if score >= 80:
+        return _decision("end", "accepted", None, "score")
+
+    reason = stop_reason(state)
+    if reason:
         return _decision(
             "end",
-            "accepted" if accepted else "max_revisions",
+            stopped_status(reason),
             None,
             reason,
+            stop_reason=reason,
         )
+
+    if state.revision_count >= state.max_revisions:
+        return _decision("end", "max_revisions", None, "max_revisions")
 
     if needs_source_repair(state) and state.search_round < state.max_search_rounds:
         return _decision(

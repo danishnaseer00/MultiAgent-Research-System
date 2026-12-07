@@ -1,4 +1,4 @@
-from app.agents.searcher import curate_sources, searcher_node
+from app.agents.searcher import curate_sources, fan_out, searcher_node
 
 
 def test_searcher_returns_sources(research_state):
@@ -63,6 +63,66 @@ def test_curator_falls_back_to_raw_sources(monkeypatch, research_state):
     assert len(result["sources"]) == 1
     assert result["sources"][0].citation_key
     assert result["errors"]
+
+
+def test_curator_rejects_all_sources_as_no_sources(monkeypatch, research_state):
+    from app.agents import searcher as searcher_module
+    from app.state import Source
+
+    state = research_state.model_copy(update={"raw_sources": [
+        Source(title="Off-topic paper", url="https://example.com/off-topic"),
+    ]})
+
+    monkeypatch.setattr(
+        searcher_module,
+        "parse_llm_json",
+        lambda _content: {"sources": [], "notes": "Nothing is relevant."},
+    )
+    result = searcher_module.curate_sources(state)
+
+    assert result["status"] == "no_sources"
+    assert result["sources"] == []
+    assert result["agent_trace"][0]["event"] == "empty"
+    assert "no relevant sources" in result["errors"][-1]
+
+
+def test_fan_out_fetches_planned_queries_in_parallel(research_state):
+    state = research_state.model_copy(update={"search_plan": ["LoRA", "QLoRA"]})
+    result = fan_out(state)
+
+    assert len(result["raw_sources"]) == 1
+    assert result["agent_trace"][0]["agent"] == "search_fanout"
+
+
+def test_fan_out_skips_supervisor_repair_rounds(research_state):
+    state = research_state.model_copy(update={
+        "search_plan": ["LoRA"],
+        "search_round": 1,
+    })
+    assert fan_out(state) == {}
+
+
+def test_searcher_stops_when_budget_is_exhausted(research_state):
+    state = research_state.model_copy(update={"max_budget": 0.1, "total_cost": 0.2})
+    result = searcher_node(state)
+
+    assert result["status"] == "budget_exhausted"
+    assert result["stop_reason"] == "budget"
+    assert result["agent_results"][0].status == "failed"
+
+
+def test_curator_skips_llm_when_budget_is_exhausted(research_state):
+    from app.state import Source
+
+    state = research_state.model_copy(update={
+        "raw_sources": [Source(title="Fallback paper", url="https://example.com")],
+        "max_budget": 0.1,
+        "total_cost": 0.2,
+    })
+    result = curate_sources(state)
+
+    assert result["sources"][0].citation_key
+    assert result["agent_trace"][0]["event"] == "skipped"
 
 
 def test_searcher_repair_round_resets_transcript(research_state):

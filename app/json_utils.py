@@ -18,8 +18,7 @@ def parse_llm_json(content: str) -> dict:
     if content.startswith("```"):
         content = content.split("\n", 1)[-1]
         content = content.rsplit("\n", 1)[0]
-        if content.endswith("```"):
-            content = content[:-3]
+        content = content.removesuffix("```")
         if content.startswith("json"):
             content = content[4:].strip()
     content = content.strip()

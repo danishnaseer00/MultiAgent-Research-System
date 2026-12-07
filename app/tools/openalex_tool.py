@@ -1,4 +1,5 @@
 import httpx
+
 from app.state import Source
 
 OPENALEX_BASE = "https://api.openalex.org"
@@ -32,7 +33,6 @@ def search_openalex(query: str, max_results: int = 5) -> list[Source]:
     params = {
         "search": query,
         "per_page": max_results,
-        "sort": "publication_date:desc",
         "mailto": "research-agent@example.com",
     }
 

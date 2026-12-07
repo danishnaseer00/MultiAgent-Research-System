@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED)](https://docker.com)
 
-End-to-end AI research system: accepts a topic, searches ArXiv/OpenAlex/Exa via Mistral LLM, writes a LaTeX paper, fact-checks it with a deep review loop, and serves results through a React UI with real-time SSE streaming.
+End-to-end AI research system: accepts a topic, searches ArXiv/OpenAlex/Exa via DeepSeek, writes a LaTeX paper, fact-checks it with a deep review loop, and serves results through a React UI with real-time SSE streaming.
 
 ---
 
@@ -20,15 +20,15 @@ End-to-end AI research system: accepts a topic, searches ArXiv/OpenAlex/Exa via 
 
 ```
 Planner ──► Approval Gate ──► Search Agent ──► Writer Agent ──► Review Team ──► Supervisor
-             (opt-in)         ReAct tool loop   draft/compile/    citation ─┐        │
-                              ArXiv/OpenAlex/   repair (max 3)    fact ─────┼──►     │
-                              Exa                                 style ────┘        │
+             (opt-in)         parallel fan-out  draft/compile/    citation ─┐        │
+                              + ReAct loop       repair (max 3)    fact ─────┼──►     │
+                              ArXiv/OpenAlex/Exa                 style ────┘        │
                                                                                     │
         ┌───────────────────────────────────────────────────────────────────────────┤
         ▼                              ▼                        ▼                   ▼
        END                      Search Agent                Analyst             Writer Agent
-  (score ≥ 80 or             (source gap, one           (claim gap, one      (prose gap or
-   budget exhausted)          repair round)              analysis round)      revisions remain)
+  (score ≥ 80,              (source gap, one           (claim gap, one      (prose gap or
+   budget/time exhausted)    repair round)              analysis round)      revisions remain)
 ```
 
 The workers are agents, not fixed LLM steps. The search worker chooses its own
@@ -45,7 +45,7 @@ LLM call, so it is reproducible and cannot loop. Every worker reports a typed
 |-------|------|----------------|
 | **Planner** | LLM step | Generates focused search queries and a research direction |
 | **Approval gate** | Interrupt (opt-in) | Pauses after planning until a human approves or rejects the plan |
-| **Search agent** | ReAct subgraph | Chooses ArXiv/OpenAlex/Exa, assesses coverage, refines queries, caps at `search_max_iterations` |
+| **Search agent** | ReAct subgraph | Fetches planned queries in parallel, then chooses ArXiv/OpenAlex/Exa, assesses coverage, and refines queries in a bounded loop |
 | **Curator** | LLM step | Ranks, deduplicates, and assigns citation keys to the retrieved sources |
 | **Analyst** | LLM specialist | Checks flagged claims against sources and gives the writer concrete fixes |
 | **Writer agent** | Subgraph | Drafts LaTeX, compiles it, reads the `pdflatex` log, and repairs errors |
@@ -65,7 +65,9 @@ round; prose and LaTeX issues go to the writer.
 ## Features
 
 - **Agentic search** — the search worker decides which of ArXiv/OpenAlex/Exa to call, assesses coverage, and refines queries in a bounded ReAct loop
-- **Budget-aware** — Higher `max_budget` → more queries, more results per source, includes Exa
+- **Parallel search fan-out** — the first planned queries hit all providers concurrently; tool calls emitted in one turn also run in parallel
+- **Cost and latency budgets** — token usage is priced per call, accumulated per run, and the supervisor stops cleanly at `MAX_BUDGET_PER_RUN` or `MAX_RUN_SECONDS`
+- **Budget-aware breadth** — Higher `max_budget` → more queries, more results per source, includes Exa
 - **Self-repairing LaTeX** — the writer agent compiles its draft, feeds `pdflatex` errors back into a repair loop (up to 3 attempts), and auto-fixes missing boilerplate
 - **Parallel review team** — citation, fact, and style specialists run concurrently; the aggregator weights their scores 40/25/35
 - **Supervisor-driven routing** — a deterministic supervisor reads review findings and sends work to the search agent (source gaps), analyst (claim gaps), or writer (prose/LaTeX), with bounded recovery budgets and typed handoffs
@@ -87,11 +89,11 @@ round; prose and LaTeX issues go to the writer.
 
 | Layer | Technology |
 |-------|-----------|
-| **Backend** | Python 3.12, FastAPI, LangGraph, LangChain-MistralAI |
+| **Backend** | Python 3.12, FastAPI, LangGraph, LangChain-OpenAI |
 | **Database** | PostgreSQL 16 (async via asyncpg + SQLAlchemy; LangGraph Postgres checkpointer via psycopg) |
 | **PDF** | TeX Live (pdflatex ×3 passes) |
 | **Frontend** | React 19, Vite, Tailwind CSS v3, motion, Phosphor Icons |
-| **LLM** | Mistral-small-2506 (via Mistral AI API) |
+| **LLM** | DeepSeek `deepseek-chat` (OpenAI-compatible API) |
 | **Search APIs** | ArXiv, OpenAlex, Exa (optional) |
 | **Reverse Proxy** | nginx (SSL termination, SSE proxy, Let's Encrypt certbot) |
 | **Observability** | LangSmith (tracing via `LANGSMITH_API_KEY`) |
@@ -104,7 +106,7 @@ round; prose and LaTeX issues go to the writer.
 ### Prerequisites
 
 - Docker & Docker Compose
-- [Mistral API key](https://console.mistral.ai)
+- [DeepSeek API key](https://platform.deepseek.com)
 
 ### Setup
 
@@ -121,7 +123,7 @@ nano .env
 
 Required in `.env`:
 ```env
-MISTRAL_API_KEY=mk_...
+DEEPSEEK_API_KEY=sk-...
 EXA_API_KEY=       # optional, skip if not using Exa
 LANGSMITH_TRACING=false
 ```
@@ -270,19 +272,25 @@ keep the existing API and UI behavior unchanged.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MISTRAL_API_KEY` | — | Mistral AI API key |
-| `MISTRAL_MODEL` | `mistral-small-2506` | Model name |
+| `DEEPSEEK_API_KEY` | — | DeepSeek API key |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | DeepSeek model name (must support tool calling) |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | OpenAI-compatible API base URL |
+| `LLM_INPUT_PRICE_PER_MTOK` | `0.28` | USD per million input tokens, used for budget accounting |
+| `LLM_OUTPUT_PRICE_PER_MTOK` | `1.10` | USD per million output tokens, used for budget accounting |
 | `EXA_API_KEY` | — | Exa search API key (optional) |
 | `DATABASE_URL` | `postgresql://agent:agent@db:5432/agent_checkpoints` | PostgreSQL connection |
 | `CORS_ORIGINS` | `*` | Comma-separated allowed origins |
 | `LANGSMITH_TRACING` | `false` | Enable LangSmith observability |
 | `LANGSMITH_API_KEY` | — | LangSmith API key (starts with `lsv2_pt_`) |
-| `MAX_BUDGET_PER_RUN` | `0.50` | Default search budget |
-| `MAX_REVISIONS` | `3` | Max revision cycles |
+| `MAX_BUDGET_PER_RUN` | `0.50` | Server-side per-run cost cap and default in USD (`0` disables the cost stop) |
+| `MAX_RUN_SECONDS` | `900` | Wall-clock budget per run (`0` disables the timeout stop) |
+| `MAX_REVISIONS` | `3` | Server-side revision cap and default |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `CHECKPOINTING_ENABLED` | `true` | Use the Postgres checkpointer (falls back to in-memory if unavailable) |
 | `CHECKPOINT_POOL_MAX_SIZE` | `10` | Max connections in the checkpoint pool |
 | `SEARCH_MAX_ITERATIONS` | `3` | Max tool-calling rounds for the search agent |
+| `SEARCH_FANOUT_QUERIES` | `4` | Planned queries fetched concurrently before the ReAct loop |
+| `MAX_SEARCH_WORKERS` | `8` | Max threads for parallel search calls |
 | `MAX_SOURCES_PER_RUN` | `20` | Hard cap on curated sources |
 | `MAX_COMPILE_ATTEMPTS` | `3` | Max writer compile/repair attempts |
 | `COMPILE_PDFS` | `true` | Compile inside the writer agent (skipped automatically if `pdflatex` is absent) |

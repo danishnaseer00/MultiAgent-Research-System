@@ -1,4 +1,3 @@
-import contextlib
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -135,26 +134,18 @@ def make_search_side_effect():
     calls = {"reason": 0}
 
     def side_effect(messages: list, **kwargs: Any) -> AIMessage:
-        lower = _prompt_text(messages)
-
-        if "search agent" in lower:
-            calls["reason"] += 1
-            last = messages[-1] if messages else None
-            if not isinstance(last, ToolMessage):
-                return AIMessage(
-                    content="",
-                    tool_calls=[{
-                        "name": "arxiv_search",
-                        "args": {"query": "LoRA fine-tuning", "max_results": 5},
-                        "id": f"call_search_{calls['reason']}",
-                    }],
-                )
-            return AIMessage(content="Coverage looks sufficient.")
-
-        if "research source curator" in lower:
-            return make_mock_response(MOCK_SEARCHER_RESPONSE)
-
-        return make_mock_response("{}")
+        calls["reason"] += 1
+        last = messages[-1] if messages else None
+        if not isinstance(last, ToolMessage):
+            return AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "arxiv_search",
+                    "args": {"query": "LoRA fine-tuning", "max_results": 5},
+                    "id": f"call_search_{calls['reason']}",
+                }],
+            )
+        return AIMessage(content="Coverage looks sufficient.")
 
     return side_effect
 
@@ -187,28 +178,26 @@ def fast_settings(monkeypatch):
     monkeypatch.setattr(settings, "max_search_rounds", 1)
     monkeypatch.setattr(settings, "max_analyst_rounds", 1)
     monkeypatch.setattr(settings, "human_approval", False)
+    monkeypatch.setattr(settings, "max_run_seconds", 900)
+    monkeypatch.setattr(settings, "search_fanout_queries", 2)
+    monkeypatch.setattr(settings, "max_search_workers", 4)
     yield
 
 
 @pytest.fixture(autouse=True)
-def mock_mistral():
-    side_effects = {
-        "app.agents.planner": mock_llm_invoke,
-        "app.agents.searcher": make_search_side_effect(),
-        "app.agents.writer": mock_llm_invoke,
-        "app.agents.reviewer": mock_llm_invoke,
-        "app.agents.analyst": mock_llm_invoke,
-    }
+def mock_llm():
+    search_effect = make_search_side_effect()
 
-    with contextlib.ExitStack() as stack:
-        mocks: dict[str, Any] = {}
-        for module, side_effect in side_effects.items():
-            mock_cls = stack.enter_context(patch(f"{module}.ChatMistralAI"))
-            instance = mock_cls.return_value
-            instance.invoke = MagicMock(side_effect=side_effect)
-            instance.bind_tools = MagicMock(return_value=instance)
-            mocks[module] = mock_cls
-        yield mocks
+    def dispatch(messages: list, **kwargs: Any) -> AIMessage:
+        if "search agent" in _prompt_text(messages):
+            return search_effect(messages, **kwargs)
+        return mock_llm_invoke(messages, **kwargs)
+
+    with patch("app.llm.ChatOpenAI") as mock_cls:
+        instance = mock_cls.return_value
+        instance.invoke = MagicMock(side_effect=dispatch)
+        instance.bind_tools = MagicMock(return_value=instance)
+        yield mock_cls
 
 
 @pytest.fixture

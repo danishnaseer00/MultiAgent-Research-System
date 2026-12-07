@@ -8,19 +8,13 @@ def pdflatex_available() -> bool:
     return shutil.which("pdflatex") is not None
 
 
-def compile_latex(
+def _compile(
     latex: str,
-    filename: str = "paper",
-    passes: int = 3,
-    timeout: int = 60,
-) -> tuple[bool, str]:
-    """Compile LaTeX in an isolated temp directory.
-
-    Returns ``(ok, log)`` instead of raising so the writer agent can feed the
-    log back into a repair step.
-    """
+    filename: str,
+    keep_pdf: bool,
+) -> tuple[bool, str, bytes | None]:
     if not pdflatex_available():
-        return False, "pdflatex not found; compile step skipped"
+        return False, "pdflatex not found; compile step skipped", None
 
     tmpdir = tempfile.mkdtemp(prefix="latex-")
     try:
@@ -28,7 +22,7 @@ def compile_latex(
         tex_path.write_text(latex, encoding="utf-8")
 
         log_parts: list[str] = []
-        for _ in range(passes):
+        for _ in range(3):
             proc = subprocess.run(
                 [
                     "pdflatex",
@@ -39,7 +33,8 @@ def compile_latex(
                 cwd=tmpdir,
                 capture_output=True,
                 text=True,
-                timeout=timeout,
+                timeout=60,
+                check=False,
             )
             log_parts.append(proc.stdout or "")
             if proc.returncode != 0:
@@ -47,44 +42,23 @@ def compile_latex(
 
         pdf_path = Path(tmpdir) / f"{filename}.pdf"
         ok = pdf_path.exists() and pdf_path.stat().st_size > 0
-        log = "\n".join(log_parts)[-4000:]
-        return ok, log
+        pdf = pdf_path.read_bytes() if keep_pdf and ok else None
+        return ok, "\n".join(log_parts)[-4000:], pdf
     except subprocess.TimeoutExpired:
-        return False, "pdflatex timed out"
+        return False, "pdflatex timed out", None
     except OSError as exc:
-        return False, f"pdflatex could not start: {exc}"
+        return False, f"pdflatex could not start: {exc}", None
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def compile_latex(latex: str, filename: str = "paper") -> tuple[bool, str]:
+    """Compile and return ``(ok, log)`` for the writer repair loop."""
+    ok, log, _ = _compile(latex, filename, keep_pdf=False)
+    return ok, log
 
 
 def compile_latex_pdf(latex: str, filename: str = "paper") -> tuple[bytes | None, str]:
-    """Compile and return the PDF bytes, for the HTTP endpoint."""
-    if not pdflatex_available():
-        return None, "pdflatex not found; is texlive installed?"
-
-    tmpdir = tempfile.mkdtemp(prefix="latex-")
-    try:
-        tex_path = Path(tmpdir) / f"{filename}.tex"
-        tex_path.write_text(latex, encoding="utf-8")
-
-        log_parts: list[str] = []
-        for _ in range(3):
-            proc = subprocess.run(
-                ["pdflatex", "-interaction=nonstopmode", f"{filename}.tex"],
-                cwd=tmpdir,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            log_parts.append(proc.stdout or "")
-
-        pdf_path = Path(tmpdir) / f"{filename}.pdf"
-        if not pdf_path.exists():
-            return None, "\n".join(log_parts)[-4000:]
-        return pdf_path.read_bytes(), "\n".join(log_parts)[-4000:]
-    except subprocess.TimeoutExpired:
-        return None, "pdflatex timed out"
-    except OSError as exc:
-        return None, f"pdflatex could not start: {exc}"
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+    """Compile and return ``(pdf_bytes, log)`` for the HTTP endpoint."""
+    ok, log, pdf = _compile(latex, filename, keep_pdf=True)
+    return (pdf if ok else None), log

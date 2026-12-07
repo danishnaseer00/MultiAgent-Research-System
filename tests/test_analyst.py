@@ -24,11 +24,10 @@ def test_analyst_parses_claim_findings(research_state):
 def test_analyst_degrades_on_llm_failure(monkeypatch, research_state):
     from app.agents import analyst as analyst_module
 
-    class Boom:
-        def __init__(self, *args, **kwargs):
-            raise RuntimeError("provider down")
+    def boom(*args, **kwargs):
+        raise RuntimeError("provider down")
 
-    monkeypatch.setattr(analyst_module, "ChatMistralAI", Boom)
+    monkeypatch.setattr(analyst_module, "get_llm", boom)
 
     state = research_state.model_copy(update={
         "latex_content": "Some paper text.",

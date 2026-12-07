@@ -8,3 +8,11 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# LLM output and third-party search APIs fail in many ways; every worker
+# degrades instead of crashing the run, so broad catches are intentional.
+ignore = ["BLE001", "S112"]

@@ -1,5 +1,5 @@
 import operator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from langchain_core.messages import AnyMessage
@@ -29,6 +29,7 @@ class AgentReview(BaseModel):
     feedback: str = ""
     issues: list[ReviewIssue] = Field(default_factory=list)
     error: str = ""
+    cost_usd: float = 0.0
 
 
 class Handoff(BaseModel):
@@ -37,7 +38,6 @@ class Handoff(BaseModel):
     to: Literal["searcher", "analyst", "writer", "human", "end"] = "writer"
     objective: str = ""
     reason: str = ""
-    context_refs: list[str] = Field(default_factory=list)
     done_when: str = ""
 
 
@@ -49,6 +49,7 @@ class AgentResult(BaseModel):
     summary: str = ""
     error: str = ""
     cost_usd: float = 0.0
+    latency_ms: float = 0.0
 
 
 class ClaimFinding(BaseModel):
@@ -72,8 +73,10 @@ class ResearchState(BaseModel):
     status: str = "planning"
     errors: list[str] = Field(default_factory=list)
     total_cost: float = 0.0
+    total_latency_ms: float = 0.0
+    stop_reason: str = ""
     max_budget: float = 0.50
-    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     # --- Search agent scratchpad -------------------------------------------
     # This is the ReAct transcript for the search worker. Only AI and tool

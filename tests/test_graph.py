@@ -38,6 +38,28 @@ def test_after_search_ends_without_sources():
     assert after_search(ResearchState(topic="test")) == "empty"
 
 
+def test_after_search_stops_when_budget_is_exhausted():
+    state = ResearchState(
+        topic="test",
+        sources=[Source(title="A paper", url="https://example.com", citation_key="a2024")],
+        max_budget=0.1,
+        total_cost=0.2,
+    )
+    assert after_search(state) == "stop"
+
+
+def test_graph_stops_cleanly_when_budget_is_exhausted(research_state):
+    state = research_state.model_copy(update={
+        "max_budget": 0.01,
+        "total_cost": 1.0,
+    })
+    result = build_graph().compile().invoke(state)
+
+    assert result["status"] == "budget_exhausted"
+    assert result["stop_reason"] == "budget"
+    assert not result["latex_content"]
+
+
 def test_graph_revises_and_keeps_trace_unique(monkeypatch, research_state):
     from app.agents import reviewer as reviewer_module
     from app.state import AgentReview

@@ -74,7 +74,6 @@ def test_routes_fabricated_citations_to_searcher():
     assert result["search_round"] == 1
     assert result["handoff"].to == "searcher"
     assert result["handoff"].reason == "source_gap"
-    assert "key0" in result["handoff"].context_refs[0]
     assert result["handoff"].done_when
 
 
@@ -157,6 +156,32 @@ def test_ends_without_a_route_when_budget_exhausted():
     result = supervisor_node(_state(review_score=75, revision_count=3))
     assert result["next_action"] == "end"
     assert result["status"] == "max_revisions"
+
+
+def test_stops_when_cost_budget_is_exhausted():
+    result = supervisor_node(_state(
+        review_score=75,
+        total_cost=1.0,
+        max_budget=0.5,
+    ))
+
+    assert result["next_action"] == "end"
+    assert result["status"] == "budget_exhausted"
+    assert result["stop_reason"] == "budget"
+
+
+def test_stops_when_latency_budget_is_exhausted(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "max_run_seconds", 1)
+    result = supervisor_node(_state(
+        review_score=75,
+        created_at="2000-01-01T00:00:00+00:00",
+    ))
+
+    assert result["next_action"] == "end"
+    assert result["status"] == "timeout"
+    assert result["stop_reason"] == "timeout"
 
 
 def test_route_mapping():
