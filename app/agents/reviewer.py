@@ -7,8 +7,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
 from app.json_utils import parse_llm_json
-from app.state import AgentReview, ResearchState, ReviewIssue
-
+from app.state import AgentResult, AgentReview, ResearchState, ReviewIssue
 
 # ---------------------------------------------------------------------------
 # Citation checker (deterministic — no LLM, no hallucination)
@@ -416,4 +415,21 @@ def reviewer_node(state: ResearchState) -> dict:
     )
     update = {key: result[key] for key in keys if key in result}
     update["agent_trace"] = result.get("agent_trace", [])[trace_start:]
+
+    reviews = [
+        _as_review(update.get(name))
+        for name in ("citation_review", "fact_review", "style_review")
+    ]
+    errors = [review.error for review in reviews if review.error]
+    update["agent_results"] = [
+        AgentResult(
+            agent="review_team",
+            status="partial" if errors else "ok",
+            summary=(
+                f"score={update.get('review_score', 0)}, "
+                f"dimensions={update.get('review_dimensions', {})}"
+            ),
+            error="; ".join(errors)[:300],
+        )
+    ]
     return update

@@ -1,6 +1,8 @@
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
-from app.graph import after_search, build_graph, review_router
+from app.config import settings
+from app.graph import after_search, build_graph
 from app.state import ResearchState, Source
 
 
@@ -10,29 +12,17 @@ def test_graph_compiles():
     assert graph is not None
 
 
-def test_review_router_accepts_high_score():
-    state = ResearchState(topic="test", review_score=85)
-    assert review_router(state) == "accept"
-
-
-def test_review_router_revises_low_score():
-    state = ResearchState(topic="test", review_score=50, revision_count=0, max_revisions=3)
-    assert review_router(state) == "revise"
-
-
-def test_review_router_accepts_after_max_revisions():
-    state = ResearchState(topic="test", review_score=50, revision_count=3, max_revisions=3)
-    assert review_router(state) == "accept"
-
-
-def test_review_router_accepts_score_80():
-    state = ResearchState(topic="test", review_score=80)
-    assert review_router(state) == "accept"
-
-
 def test_graph_has_correct_nodes():
     builder = build_graph()
-    expected = {"planner", "searcher", "writer", "reviewer"}
+    expected = {
+        "planner",
+        "approval_gate",
+        "searcher",
+        "analyst",
+        "writer",
+        "reviewer",
+        "supervisor",
+    }
     assert set(builder.nodes) == expected
 
 
@@ -66,9 +56,19 @@ def test_graph_revises_and_keeps_trace_unique(monkeypatch, research_state):
     config = {"configurable": {"thread_id": "test-revision-thread"}}
     result = graph.invoke(research_state, config)
 
+    # The first review has only two curated sources and a low score, so the
+    # supervisor triggers one source-repair round before the writer revises.
+    assert result["search_round"] == 1
     assert result["revision_count"] == 2
     assert result["review_score"] >= 80
     assert result["status"] == "accepted"
+
+    supervisor_routes = [
+        event["detail"] for event in result["agent_trace"]
+        if event["agent"] == "supervisor"
+    ]
+    assert any("searcher" in route for route in supervisor_routes)
+    assert any("end" in route for route in supervisor_routes)
 
     writer_events = [e for e in result["agent_trace"] if e["agent"] == "writer"]
     review_events = [
@@ -78,6 +78,12 @@ def test_graph_revises_and_keeps_trace_unique(monkeypatch, research_state):
     # Two writer passes (draft + skipped compile each) and two review passes.
     assert len(writer_events) == 4
     assert len(review_events) == 8
+
+    search_results = [
+        r for r in result["agent_results"] if r.agent == "search_agent"
+    ]
+    assert len(search_results) == 2
+    assert all(r.status in {"ok", "partial"} for r in search_results)
 
 
 def test_graph_checkpoints_state(research_state):
@@ -89,5 +95,45 @@ def test_graph_checkpoints_state(research_state):
 
     assert snapshot.values["topic"] == research_state.topic
     assert snapshot.values["review_score"] == result["review_score"]
-    assert snapshot.values["status"] in {"accepted", "revising"}
+    assert snapshot.values["status"] == "accepted"
     assert len(snapshot.values["sources"]) >= 2
+
+
+def test_graph_interrupts_for_human_approval(monkeypatch, research_state):
+    monkeypatch.setattr(settings, "human_approval", True)
+
+    graph = build_graph().compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "test-approval-thread"}}
+
+    first = graph.invoke(research_state, config)
+    assert "__interrupt__" in first
+    assert "search_plan" in first
+
+    snapshot = graph.get_state(config)
+    assert snapshot.next == ("approval_gate",)
+
+    final = graph.invoke(
+        Command(resume={"approved": True, "feedback": "looks good"}),
+        config,
+    )
+
+    assert final["human_approved"] is True
+    assert final["human_feedback"] == "looks good"
+    assert final["status"] == "accepted"
+    assert len(final["sources"]) >= 2
+    assert final["latex_content"]
+
+
+def test_graph_rejection_stops_after_approval(monkeypatch, research_state):
+    monkeypatch.setattr(settings, "human_approval", True)
+
+    graph = build_graph().compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "test-rejection-thread"}}
+
+    graph.invoke(research_state, config)
+    final = graph.invoke(Command(resume={"approved": False}), config)
+
+    assert final["human_approved"] is False
+    assert final["status"] == "rejected"
+    assert final["sources"] == []
+    assert not any(event["agent"] == "writer" for event in final["agent_trace"])

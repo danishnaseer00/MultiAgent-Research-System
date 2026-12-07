@@ -1,9 +1,9 @@
 import contextlib
-from unittest.mock import MagicMock, patch
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from app.state import Source
 
@@ -94,12 +94,27 @@ MOCK_REVIEWER_RESPONSE = """{
   ]
 }"""
 
+MOCK_ANALYST_RESPONSE = """{
+  "findings": [
+    {
+      "claim": "LoRA freezes pre-trained weights and injects trainable rank decomposition matrices.",
+      "location": "Introduction",
+      "status": "supported",
+      "support": "hu2021lora abstract confirms frozen weights and rank decomposition matrices.",
+      "fix": "No change needed."
+    }
+  ],
+  "summary": "The central LoRA claim is supported by hu2021lora. No unsupported claims were found."
+}"""
+
 
 def mock_llm_invoke(messages: list, **kwargs: Any) -> AIMessage:
     lower = _prompt_text(messages)
 
     if "research source curator" in lower:
         return make_mock_response(MOCK_SEARCHER_RESPONSE)
+    if "claim analyst" in lower:
+        return make_mock_response(MOCK_ANALYST_RESPONSE)
     if "search planning specialist" in lower or "search plan" in lower:
         return make_mock_response(MOCK_PLANNER_RESPONSE)
     if "thebibliography" in lower or "academic ai research paper writer" in lower:
@@ -112,7 +127,11 @@ def mock_llm_invoke(messages: list, **kwargs: Any) -> AIMessage:
 
 
 def make_search_side_effect():
-    """First turn emits a tool call, second turn says it has enough."""
+    """Call a tool on any turn whose last transcript message is not a tool result.
+
+    This also supports supervisor repair rounds, which reset the transcript
+    and therefore need a fresh tool call.
+    """
     calls = {"reason": 0}
 
     def side_effect(messages: list, **kwargs: Any) -> AIMessage:
@@ -120,13 +139,14 @@ def make_search_side_effect():
 
         if "search agent" in lower:
             calls["reason"] += 1
-            if calls["reason"] == 1:
+            last = messages[-1] if messages else None
+            if not isinstance(last, ToolMessage):
                 return AIMessage(
                     content="",
                     tool_calls=[{
                         "name": "arxiv_search",
                         "args": {"query": "LoRA fine-tuning", "max_results": 5},
-                        "id": "call_search_1",
+                        "id": f"call_search_{calls['reason']}",
                     }],
                 )
             return AIMessage(content="Coverage looks sufficient.")
@@ -164,6 +184,9 @@ def fast_settings(monkeypatch):
 
     monkeypatch.setattr(settings, "compile_pdfs", False)
     monkeypatch.setattr(settings, "search_max_iterations", 3)
+    monkeypatch.setattr(settings, "max_search_rounds", 1)
+    monkeypatch.setattr(settings, "max_analyst_rounds", 1)
+    monkeypatch.setattr(settings, "human_approval", False)
     yield
 
 
@@ -174,6 +197,7 @@ def mock_mistral():
         "app.agents.searcher": make_search_side_effect(),
         "app.agents.writer": mock_llm_invoke,
         "app.agents.reviewer": mock_llm_invoke,
+        "app.agents.analyst": mock_llm_invoke,
     }
 
     with contextlib.ExitStack() as stack:
@@ -189,10 +213,13 @@ def mock_mistral():
 
 @pytest.fixture
 def research_state():
+    from app.config import settings
     from app.state import ResearchState
 
     return ResearchState(
         topic="LoRA fine-tuning for large language models",
         max_budget=0.50,
         max_revisions=3,
+        max_search_rounds=settings.max_search_rounds,
+        max_analyst_rounds=settings.max_analyst_rounds,
     )

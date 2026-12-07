@@ -63,3 +63,50 @@ def test_curator_falls_back_to_raw_sources(monkeypatch, research_state):
     assert len(result["sources"]) == 1
     assert result["sources"][0].citation_key
     assert result["errors"]
+
+
+def test_searcher_repair_round_resets_transcript(research_state):
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from app.state import Handoff, Source
+
+    prior_ai = AIMessage(
+        content="old transcript",
+        tool_calls=[{
+            "name": "arxiv_search",
+            "args": {"query": "old query"},
+            "id": "old_call",
+        }],
+    )
+    prior_tool = ToolMessage(
+        content="[]",
+        tool_call_id="old_call",
+        name="arxiv_search",
+    )
+
+    state = research_state.model_copy(update={
+        "search_plan": ["LoRA fine-tuning"],
+        "sources": [Source(title="Old", citation_key="old")],
+        "raw_sources": [Source(title="Old raw", citation_key="old_raw")],
+        "search_messages": [prior_ai, prior_tool],
+        "search_iterations": 2,
+        "search_round": 1,
+        "handoff": Handoff(
+            to="searcher",
+            objective="Find a source that supports the adapter-placement claim.",
+            reason="source_gap",
+            done_when="The claim is backed by a retrieved source.",
+        ),
+    })
+
+    result = searcher_node(state)
+
+    assert result["handoff"] is None
+    assert result["search_iterations"] < 3
+    assert all(
+        "old transcript" not in str(getattr(message, "content", ""))
+        for message in result["search_messages"]
+    )
+    assert result["agent_results"][0].agent == "search_agent"
+    assert "round=2" in result["agent_results"][0].summary
+    assert len(result["sources"]) >= 2

@@ -19,52 +19,46 @@ End-to-end AI research system: accepts a topic, searches ArXiv/OpenAlex/Exa via 
 ### Multi-Agent Topology
 
 ```
-                         ┌─────────────┐
-                         │   Planner   │
-                         └──────┬──────┘
-                                ▼
-                    ┌───────────────────────┐
-                    │     Search Agent      │
-                    │  ReAct tool loop      │
-                    │  ArXiv/OpenAlex/Exa   │
-                    └──────────┬────────────┘
-                               ▼
-                    ┌───────────────────────┐
-                    │     Writer Agent      │
-                    │  draft → compile →    │
-                    │  repair (max 3)       │
-                    └──────────┬────────────┘
-                               ▼
-              ┌─────────────────────────────────┐
-              │          Review Team            │
-              │  citation ─┐                    │
-              │  fact ─────┼──► aggregator      │
-              │  style ────┘                    │
-              └──────────────┬──────────────────┘
-                             ▼
-              score ≥ 80 or revisions exhausted?
-                    │ yes                    │ no
-                    ▼                        ▼
-                   END                Writer (revise)
+Planner ──► Approval Gate ──► Search Agent ──► Writer Agent ──► Review Team ──► Supervisor
+             (opt-in)         ReAct tool loop   draft/compile/    citation ─┐        │
+                              ArXiv/OpenAlex/   repair (max 3)    fact ─────┼──►     │
+                              Exa                                 style ────┘        │
+                                                                                    │
+        ┌───────────────────────────────────────────────────────────────────────────┤
+        ▼                              ▼                        ▼                   ▼
+       END                      Search Agent                Analyst             Writer Agent
+  (score ≥ 80 or             (source gap, one           (claim gap, one      (prose gap or
+   budget exhausted)          repair round)              analysis round)      revisions remain)
 ```
 
-The top-level graph is deterministic; the workers are agents. The search
-worker chooses its own tools and queries. The writer compiles its own LaTeX and
-repairs compile errors. The review team runs three specialists in parallel and
-aggregates their scores.
+The workers are agents, not fixed LLM steps. The search worker chooses its own
+tools and queries. The writer compiles its own LaTeX and repairs compile errors.
+The review team runs three specialists in parallel and aggregates their scores.
+
+A deterministic **supervisor** owns routing. It never writes, searches, or
+reviews; it reads the review dimensions and issues, enforces repair budgets, and
+issues a typed `Handoff` to the next specialist. Routing is code rather than an
+LLM call, so it is reproducible and cannot loop. Every worker reports a typed
+`AgentResult` (`ok` / `partial` / `failed`) to the shared blackboard.
 
 | Agent | Type | Responsibility |
 |-------|------|----------------|
 | **Planner** | LLM step | Generates focused search queries and a research direction |
+| **Approval gate** | Interrupt (opt-in) | Pauses after planning until a human approves or rejects the plan |
 | **Search agent** | ReAct subgraph | Chooses ArXiv/OpenAlex/Exa, assesses coverage, refines queries, caps at `search_max_iterations` |
 | **Curator** | LLM step | Ranks, deduplicates, and assigns citation keys to the retrieved sources |
+| **Analyst** | LLM specialist | Checks flagged claims against sources and gives the writer concrete fixes |
 | **Writer agent** | Subgraph | Drafts LaTeX, compiles it, reads the `pdflatex` log, and repairs errors |
 | **Citation checker** | Deterministic | Extracts `\cite`/`\bibitem` keys and flags missing or fabricated citations |
 | **Fact checker** | LLM specialist | Verifies claims against source abstracts |
 | **Style checker** | LLM specialist | Checks structure, writing, and LaTeX correctness |
 | **Review aggregator** | Deterministic | Weights the three reviews into a 0–100 score and merged feedback |
+| **Supervisor** | Deterministic router | Accepts, repairs sources, analyzes claims, or sends the paper back to the writer |
 
-The pipeline loops back to Writer if score < 80 and `revision_count < max_revisions`.
+The run ends when the score is ≥ 80 or the revision budget is exhausted. Low
+citation scores route to the search agent for one source-repair round;
+unsupported or misattributed claims route to the analyst for one claim-check
+round; prose and LaTeX issues go to the writer.
 
 ---
 
@@ -74,9 +68,12 @@ The pipeline loops back to Writer if score < 80 and `revision_count < max_revisi
 - **Budget-aware** — Higher `max_budget` → more queries, more results per source, includes Exa
 - **Self-repairing LaTeX** — the writer agent compiles its draft, feeds `pdflatex` errors back into a repair loop (up to 3 attempts), and auto-fixes missing boilerplate
 - **Parallel review team** — citation, fact, and style specialists run concurrently; the aggregator weights their scores 40/25/35
-- **Postgres checkpointing** — every graph step is checkpointed; `thread_id` is a real resumable run ID
+- **Supervisor-driven routing** — a deterministic supervisor reads review findings and sends work to the search agent (source gaps), analyst (claim gaps), or writer (prose/LaTeX), with bounded recovery budgets and typed handoffs
+- **Typed worker results** — every agent appends an `AgentResult` (`ok`/`partial`/`failed`) so failures degrade visibly instead of silently
+- **Opt-in human approval** — `HUMAN_APPROVAL=true` pauses after planning; resume with `POST /research/approve/{thread_id}`. Off by default, so the existing API and frontend contract is unchanged
+- **Postgres checkpointing** — every graph step is checkpointed; `thread_id` is a real resumable run ID, including paused approval runs
 - **Smart JSON parsing** — Handles invalid backslash escapes, trailing commas, markdown fences from LLM output
-- **Real-time SSE streaming** — `/research/run/stream` pushes planner → searcher → writer → reviewer progress to the UI
+- **Real-time SSE streaming** — `/research/run/stream` pushes planner → search → analyst → writer → reviewer → supervisor progress to the UI, plus `approval_required` when human approval is enabled
 - **PDF compilation** — Docker container runs `pdflatex` 3× for correct citation cross-references
 - **Dark/light theme** — Persistent toggle via Tailwind `dark:` class, emerald accent in both modes
 - **Research history** — All results persisted to PostgreSQL, browsable from the UI
@@ -136,6 +133,18 @@ docker compose up --build -d
 ```
 
 Backend at `http://localhost:8000`, health check at `/health`.
+
+### Local backend (Windows)
+
+The Postgres checkpointer requires a selector event loop on Windows. Start the
+API with:
+
+```bash
+python run_dev.py --port 8000
+```
+
+Do not use `uvicorn app.main:app` directly on Windows: psycopg rejects the
+default `ProactorEventLoop`, and the app falls back to in-memory checkpoints.
 
 ### Frontend (development)
 
@@ -231,10 +240,27 @@ sudo certbot renew --dry-run
 | `GET` | `/health` | Health check |
 | `POST` | `/research/run` | Run full pipeline (blocking) |
 | `POST` | `/research/run/stream` | Run pipeline with SSE streaming |
+| `POST` | `/research/approve/{thread_id}` | Approve or reject a paused run (`HUMAN_APPROVAL=true` only) |
 | `GET` | `/research/history` | List past research runs |
 | `GET` | `/research/result/{id}` | Get full result by thread ID |
 | `POST` | `/compile` | Compile LaTeX to PDF |
 | `POST` | `/research/download-latex` | Download .tex file |
+
+### Human approval (optional)
+
+Set `HUMAN_APPROVAL=true` to pause after planning. `POST /research/run` then
+returns `status="awaiting_approval"`, and the SSE stream emits an
+`approval_required` event with the thread ID, plan, and research direction.
+Resume the checkpointed run with:
+
+```bash
+curl -X POST http://localhost:8000/research/approve/<thread_id> \
+  -H "Content-Type: application/json" \
+  -d '{"approved": true, "feedback": "focus on 2024+ papers"}'
+```
+
+The bundled frontend does not include an approval UI; leave the flag off to
+keep the existing API and UI behavior unchanged.
 
 ---
 
@@ -260,6 +286,9 @@ sudo certbot renew --dry-run
 | `MAX_SOURCES_PER_RUN` | `20` | Hard cap on curated sources |
 | `MAX_COMPILE_ATTEMPTS` | `3` | Max writer compile/repair attempts |
 | `COMPILE_PDFS` | `true` | Compile inside the writer agent (skipped automatically if `pdflatex` is absent) |
+| `MAX_SEARCH_ROUNDS` | `1` | Supervisor source-repair rounds per run |
+| `MAX_ANALYST_ROUNDS` | `1` | Supervisor claim-analysis rounds per run |
+| `HUMAN_APPROVAL` | `false` | Pause after planning and wait for `POST /research/approve/{thread_id}` |
 
 ### Frontend (Vercel env vars)
 

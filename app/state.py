@@ -1,6 +1,6 @@
 import operator
 from datetime import datetime, timezone
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
@@ -29,6 +29,34 @@ class AgentReview(BaseModel):
     feedback: str = ""
     issues: list[ReviewIssue] = Field(default_factory=list)
     error: str = ""
+
+
+class Handoff(BaseModel):
+    """Typed instruction passed from the supervisor to the next worker."""
+
+    to: Literal["searcher", "analyst", "writer", "human", "end"] = "writer"
+    objective: str = ""
+    reason: str = ""
+    context_refs: list[str] = Field(default_factory=list)
+    done_when: str = ""
+
+
+class AgentResult(BaseModel):
+    """Structured outcome every worker appends to the blackboard."""
+
+    agent: str
+    status: Literal["ok", "partial", "failed"] = "ok"
+    summary: str = ""
+    error: str = ""
+    cost_usd: float = 0.0
+
+
+class ClaimFinding(BaseModel):
+    claim: str = ""
+    location: str = ""
+    status: Literal["supported", "unsupported", "overstated"] = "unsupported"
+    support: str = ""
+    fix: str = ""
 
 
 class ResearchState(BaseModel):
@@ -65,6 +93,25 @@ class ResearchState(BaseModel):
     style_review: AgentReview = Field(default_factory=AgentReview)
     review_issues: list[ReviewIssue] = Field(default_factory=list)
     review_dimensions: dict[str, int] = Field(default_factory=dict)
+
+    # --- Supervisor / dynamic routing --------------------------------------
+    next_action: str = ""
+    handoff: Handoff | None = None
+    search_round: int = 0
+    max_search_rounds: int = 1
+    analyst_round: int = 0
+    max_analyst_rounds: int = 1
+    analyst_notes: str = ""
+    claims: list[ClaimFinding] = Field(default_factory=list)
+
+    # --- Human-in-the-loop -------------------------------------------------
+    human_approved: bool | None = None
+    human_feedback: str = ""
+
+    # --- Structured worker outcomes ----------------------------------------
+    # operator.add lets parallel review branches append without clobbering
+    # one another, and keeps a full audit trail across revisions.
+    agent_results: Annotated[list[AgentResult], operator.add] = Field(default_factory=list)
 
     # --- Observability -----------------------------------------------------
     # operator.add lets parallel review branches append without clobbering

@@ -5,7 +5,7 @@ from langchain_mistralai import ChatMistralAI
 from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
-from app.state import ResearchState
+from app.state import AgentResult, ResearchState
 from app.tools.latex import compile_latex, pdflatex_available
 
 WRITER_PROMPT = r"""You are an academic AI research paper writer. Given a topic, curated sources with citation keys, and research notes, produce a complete LaTeX paper.
@@ -116,13 +116,28 @@ def _sources_text(state: ResearchState) -> str:
 
 
 def _revision_context(state: ResearchState) -> str:
-    if state.revision_count <= 0 or not state.review_feedback:
+    parts: list[str] = []
+
+    if state.revision_count > 0 or state.review_feedback:
+        parts.append(
+            f"## Revision requested (attempt {state.revision_count}/{state.max_revisions})\n"
+            f"Previous review feedback to address:\n{state.review_feedback}\n"
+            f"Previous score: {state.review_score}/100"
+        )
+    if state.analyst_notes:
+        parts.append(f"## Analyst findings\n{state.analyst_notes}")
+    if state.handoff and state.handoff.objective:
+        parts.append(
+            f"## Supervisor objective\n{state.handoff.objective}\n"
+            f"Done when: {state.handoff.done_when}"
+        )
+    if state.human_feedback:
+        parts.append(f"## Human feedback\n{state.human_feedback}")
+
+    if not parts:
         return ""
-    return (
-        f"\n\n## Revision requested (attempt {state.revision_count}/{state.max_revisions})\n"
-        f"Previous review feedback to address:\n{state.review_feedback}\n"
-        f"Previous score: {state.review_score}/100\n\n"
-        "Fix ALL issues mentioned above. Improve the paper until it would score 80+."
+    return "\n\n" + "\n\n".join(parts) + (
+        "\n\nFix ALL issues mentioned above. Improve the paper until it would score 80+."
     )
 
 
@@ -267,7 +282,24 @@ def writer_node(state: ResearchState) -> dict:
     so a revision pass does not re-emit the previous pass's trace.
     """
     trace_start = len(state.agent_trace)
-    result = _writer_agent.invoke(state)
+
+    try:
+        result = _writer_agent.invoke(state)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        return {
+            "status": "reviewing",
+            "handoff": None,
+            "errors": state.errors + [f"Writer agent failed: {error}"],
+            "agent_results": [
+                AgentResult(agent="writer", status="failed", error=error)
+            ],
+            "agent_trace": [{
+                "agent": "writer",
+                "event": "failed",
+                "detail": error[:300],
+            }],
+        }
 
     keys = (
         "latex_content",
@@ -279,4 +311,20 @@ def writer_node(state: ResearchState) -> dict:
     )
     update = {key: result[key] for key in keys if key in result}
     update["agent_trace"] = result.get("agent_trace", [])[trace_start:]
+    update["handoff"] = None
+
+    compile_ok = bool(update.get("compile_ok"))
+    summary = (
+        f"{len(update.get('latex_content', ''))} chars, "
+        f"compile_attempts={update.get('compile_attempts', 0)}, "
+        f"compile_ok={compile_ok}"
+    )
+    update["agent_results"] = [
+        AgentResult(
+            agent="writer",
+            status="ok" if compile_ok else "partial",
+            summary=summary,
+            error="" if compile_ok else update.get("compile_log", "")[-300:],
+        )
+    ]
     return update

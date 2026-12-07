@@ -8,11 +8,10 @@ from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
 from app.json_utils import parse_llm_json
-from app.state import ResearchState, Source
+from app.state import AgentResult, ResearchState, Source
 from app.tools.arxiv_tool import search_arxiv
 from app.tools.exa_tool import search_exa
 from app.tools.openalex_tool import search_openalex
-
 
 _SOURCE_TYPE_ALIASES = {
     "icml": "arxiv",
@@ -109,6 +108,8 @@ have three tools:
 5. Never fabricate sources. Only report what the tools return.
 6. Stop calling tools when you have enough strong sources. Then reply with a
    short summary of coverage and no tool calls.
+7. If a supervisor repair objective is present, target the missing or
+   fabricated sources it names. Do not repeat queries that already succeeded.
 
 You are not the writer. Do not produce a paper. Do not invent citation keys.
 """
@@ -153,13 +154,29 @@ def _search_intensity(budget: float) -> tuple[int, int, bool]:
 def _search_context(state: ResearchState) -> str:
     per_query, query_limit, include_exa = _search_intensity(state.max_budget)
     queries = "\n".join(f"- {q}" for q in state.search_plan[:query_limit])
-    return (
-        f"Topic: {state.topic}\n\n"
-        f"Planned queries:\n{queries or '- (none)'}\n\n"
-        f"Search intensity: use max_results={per_query} per tool call.\n"
-        f"Exa available: {'yes' if include_exa else 'prefer ArXiv/OpenAlex only'}.\n"
-        f"Already collected: {len(state.raw_sources)} raw sources."
-    )
+    parts = [
+        (
+            f"Topic: {state.topic}\n\n"
+            f"Planned queries:\n{queries or '- (none)'}\n\n"
+            f"Search intensity: use max_results={per_query} per tool call.\n"
+            f"Exa available: {'yes' if include_exa else 'prefer ArXiv/OpenAlex only'}.\n"
+            f"Already collected: {len(state.raw_sources)} raw sources.\n"
+            f"Search round: {state.search_round + 1}."
+        ),
+    ]
+
+    if state.handoff and state.handoff.objective:
+        parts.append(
+            "Supervisor repair objective:\n"
+            f"{state.handoff.objective}\n"
+            f"Done when: {state.handoff.done_when}"
+        )
+    if state.human_feedback:
+        parts.append(f"Human feedback on the plan:\n{state.human_feedback}")
+    if state.review_feedback:
+        parts.append(f"Review feedback:\n{state.review_feedback[:1500]}")
+
+    return "\n\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -351,9 +368,33 @@ def searcher_node(state: ResearchState) -> dict:
     Only the fields this subgraph owns are returned. In particular,
     ``agent_trace`` is sliced to the entries added by this run so the
     top-level ``operator.add`` reducer does not duplicate earlier entries.
+    A supervisor repair round starts with a fresh ReAct transcript.
     """
+    is_repair = bool(state.handoff and state.handoff.to == "searcher")
+    agent_state = (
+        state.model_copy(update={"search_messages": [], "search_iterations": 0})
+        if is_repair
+        else state
+    )
+
     trace_start = len(state.agent_trace)
-    result = _search_agent.invoke(state)
+    try:
+        result = _search_agent.invoke(agent_state)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        return {
+            "status": "no_sources" if not state.sources else state.status,
+            "handoff": None,
+            "errors": state.errors + [f"Search agent failed: {error}"],
+            "agent_results": [
+                AgentResult(agent="search_agent", status="failed", error=error)
+            ],
+            "agent_trace": [{
+                "agent": "search_agent",
+                "event": "failed",
+                "detail": error[:300],
+            }],
+        }
 
     keys = (
         "sources",
@@ -366,4 +407,26 @@ def searcher_node(state: ResearchState) -> dict:
     )
     update = {key: result[key] for key in keys if key in result}
     update["agent_trace"] = result.get("agent_trace", [])[trace_start:]
+    update["handoff"] = None
+
+    sources = update.get("sources", [])
+    new_errors = update.get("errors", [])[len(state.errors):]
+    if not sources:
+        status, error = "failed", (new_errors[-1] if new_errors else "no sources found")
+    elif new_errors:
+        status, error = "partial", new_errors[-1]
+    else:
+        status, error = "ok", ""
+
+    update["agent_results"] = [
+        AgentResult(
+            agent="search_agent",
+            status=status,
+            summary=(
+                f"{len(sources)} sources, round={state.search_round + 1}, "
+                f"iterations={update.get('search_iterations', 0)}"
+            ),
+            error=error,
+        )
+    ]
     return update
