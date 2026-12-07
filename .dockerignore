@@ -1,0 +1,26 @@
+# Keep secrets and local-only files out of the Docker build context.
+.git
+.gitignore
+.env
+.env.*
+*.log
+
+# Python and test artifacts
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.venv
+venv
+
+# Not needed by the backend image
+frontend
+tests
+run_dev.py
+README.md
+DEPLOY_ORACLE.md
+LICENSE
+system_diagram.png
+docker-compose*.yml
+deploy.sh
+pyproject.toml

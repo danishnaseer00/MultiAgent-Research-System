@@ -381,7 +381,14 @@ async def run_research_stream(req: ResearchRequest):
             await save_run(thread_id=thread_id, topic=req.topic, status="error", errors=[str(e)[:1000]])
             yield _sse("error", {"message": f"{type(e).__name__}: {str(e)[:1000]}"})
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 class ApprovalRequest(BaseModel):

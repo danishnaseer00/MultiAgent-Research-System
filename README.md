@@ -148,6 +148,9 @@ python run_dev.py --port 8000
 Do not use `uvicorn app.main:app` directly on Windows: psycopg rejects the
 default `ProactorEventLoop`, and the app falls back to in-memory checkpoints.
 
+`run_dev.py` is a Windows-only development helper. It is excluded from the
+Docker build context; the production image starts `uvicorn` directly.
+
 ### Frontend (development)
 
 ```bash
