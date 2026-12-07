@@ -73,7 +73,6 @@ def test_routes_fabricated_citations_to_searcher():
     assert result["status"] == "searching"
     assert result["search_round"] == 1
     assert result["handoff"].to == "searcher"
-    assert result["handoff"].reason == "source_gap"
     assert result["handoff"].done_when
 
 
@@ -115,7 +114,6 @@ def test_routes_claim_problems_to_analyst():
     assert result["status"] == "analyzing"
     assert result["analyst_round"] == 1
     assert result["handoff"].to == "analyst"
-    assert result["handoff"].reason == "claim_gap"
     assert "unsupported" in result["handoff"].objective.lower()
 
 
@@ -144,7 +142,6 @@ def test_routes_prose_problems_to_writer():
     assert result["next_action"] == "writer"
     assert result["status"] == "revising"
     assert result["handoff"].to == "writer"
-    assert result["handoff"].reason == "prose_gap"
 
 
 def test_falls_back_to_writer_when_revisions_remain():

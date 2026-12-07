@@ -154,8 +154,8 @@ class ResearchResponse(BaseModel):
     stop_reason: str = ""
 
 
-def _sources_payload(sources) -> list[dict]:
-    return [s.model_dump() if hasattr(s, "model_dump") else s for s in sources]
+def _sources_payload(sources: list[Source]) -> list[dict]:
+    return [source.model_dump() for source in sources]
 
 
 def _initial_state(req: ResearchRequest) -> ResearchState:

@@ -1,6 +1,5 @@
 from typing import Literal
 
-from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,12 +10,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # DeepSeek is OpenAI-compatible. The second alias keeps the old typo in
-    # existing local .env files working.
-    deepseek_api_key: str = Field(
-        default="",
-        validation_alias=AliasChoices("DEEPSEEK_API_KEY", "deepseep_api"),
-    )
+    deepseek_api_key: str = ""
     deepseek_model: str = "deepseek-chat"
     deepseek_base_url: str = "https://api.deepseek.com"
     llm_timeout_seconds: int = 120

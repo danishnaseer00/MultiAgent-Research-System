@@ -36,7 +36,7 @@ def search_exa(query: str, max_results: int = 5) -> list[Source]:
     data = resp.json()
 
     sources: list[Source] = []
-    for result in data.get("results", data.get("data", [])):
+    for result in data.get("results", []):
         url = result.get("url", "")
         sources.append(Source(
             title=result.get("title", "") or "",

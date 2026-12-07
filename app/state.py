@@ -35,9 +35,8 @@ class AgentReview(BaseModel):
 class Handoff(BaseModel):
     """Typed instruction passed from the supervisor to the next worker."""
 
-    to: Literal["searcher", "analyst", "writer", "human", "end"] = "writer"
+    to: Literal["searcher", "analyst", "writer"] = "writer"
     objective: str = ""
-    reason: str = ""
     done_when: str = ""
 
 

@@ -61,7 +61,6 @@ def _source_handoff(state: ResearchState) -> Handoff:
     return Handoff(
         to="searcher",
         objective=objective,
-        reason="source_gap",
         done_when="Each flagged citation is either backed by a retrieved source or removed from the paper.",
     )
 
@@ -79,7 +78,6 @@ def _analyst_handoff(state: ResearchState) -> Handoff:
     return Handoff(
         to="analyst",
         objective=objective,
-        reason="claim_gap",
         done_when="Every major factual claim is marked supported, overstated, or unsupported with a fix.",
     )
 
@@ -98,7 +96,6 @@ def _writer_handoff(state: ResearchState) -> Handoff:
     return Handoff(
         to="writer",
         objective=objective,
-        reason="prose_gap",
         done_when="The review findings are resolved and the paper still compiles.",
     )
 

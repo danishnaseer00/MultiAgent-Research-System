@@ -154,7 +154,6 @@ def test_searcher_repair_round_resets_transcript(research_state):
         "handoff": Handoff(
             to="searcher",
             objective="Find a source that supports the adapter-placement claim.",
-            reason="source_gap",
             done_when="The claim is backed by a retrieved source.",
         ),
     })
